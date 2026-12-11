@@ -170,6 +170,16 @@ jobs:
         run: |
           scripts/build-guest.sh
           rm -rf build/guest/*.dSYM
+      - uses: actions/cache@v6
+        id: bundle
+        with:
+          path: build/gpu/bundle/reims-graphics.bundle
+          key: test-bundle-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh', '.github/workflows/test.yml') }}
+      - name: Metal bundle (arm64e, iOS SDK)
+        if: steps.bundle.outputs.cache-hit != 'true'
+        run: |
+          scripts/gpu-sources.sh reims-vgpu
+          JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh bundle
       # The same ABI tests on this Mac's own XNU: the kept records have to be what it answers.
       - name: ABI tests on XNU
         run: |
@@ -179,6 +189,11 @@ jobs:
         with:
           name: guest
           path: build/guest/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: metal-bundle
+          path: build/gpu/bundle/reims-graphics.bundle/
           if-no-files-found: error
 
   guest:
@@ -202,6 +217,10 @@ jobs:
         with:
           name: guest
           path: build/guest
+      - uses: actions/download-artifact@v8
+        with:
+          name: metal-bundle
+          path: build/gpu/bundle/reims-graphics.bundle
       - name: Room for the firmware
         run: |
           # The IPSW (11.4 GB) and the root made of it (22 GB) are there together.
@@ -232,13 +251,26 @@ jobs:
           time scripts/test-guest.sh
       - name: Metal device records
         run: |
+          bundle_dest="$IDROID_LOCAL_DIR/root/System/Library/Extensions/reims-graphics.bundle"
+          rm -rf "$bundle_dest"
+          mkdir -p "$(dirname "$bundle_dest")"
+          cp -R build/gpu/bundle/reims-graphics.bundle "$bundle_dest"
+          chmod 755 "$bundle_dest/reims-graphics"
+          test -x "$bundle_dest/reims-graphics"
           found=0
           for rec in gpu/record/*.igdv; do
             [ -f "$rec" ] || continue
             found=1
             echo "== metaldev with $rec"
+            set +e
             out=$(scripts/run.sh --gpu-record "$PWD/$rec" /usr/local/bin/metaldev 2>&1)
+            rc=$?
+            set -e
             echo "$out"
+            if [ "$rc" -ne 0 ]; then
+              echo "::error::metaldev failed for $rec (exit $rc)"
+              exit "$rc"
+            fi
             echo "$out" | grep -q '^metaldev: done$'
           done
           [ "$found" = 1 ]
