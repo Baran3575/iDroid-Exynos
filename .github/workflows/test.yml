@@ -230,6 +230,18 @@ jobs:
         run: |
           scripts/run.sh /usr/local/bin/hello 2>&1 | tail -20 || true
           time scripts/test-guest.sh
+      - name: Metal device records
+        run: |
+          found=0
+          for rec in gpu/record/*.igdv; do
+            [ -f "$rec" ] || continue
+            found=1
+            echo "== metaldev with $rec"
+            out=$(scripts/run.sh --gpu-record "$PWD/$rec" /usr/local/bin/metaldev 2>&1)
+            echo "$out"
+            echo "$out" | grep -q '^metaldev: done$'
+          done
+          [ "$found" = 1 ]
       - name: ABI tests, ikernel against XNU's records
         run: scripts/test-abi.sh
       - name: Basic operations, base against head
