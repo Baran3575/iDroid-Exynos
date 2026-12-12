@@ -28,9 +28,9 @@ Signed-off-by: google-labs-stitch[bot] <315546542+google-labs-stitch[bot]@users.
 ---
  crates/metal2vulkan/src/cache/mod.rs          |   2 +-
  .../lower/stage_io/extended_unorm_color.rs    |  38 +-
- .../src/pipeline/link/graphics.rs             |  38 +-
- .../tests/engine_extended_range/targets.rs    | 380 ++++++++++++------
- 4 files changed, 288 insertions(+), 170 deletions(-)
+ .../src/pipeline/link/graphics.rs             |  44 +-
+ .../tests/engine_extended_range/targets.rs    | 420 ++++++++++++------
+ 4 files changed, 337 insertions(+), 167 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
 index 074052a42933be7bfbee78f1bf9d222a150f6855..ab70f71d51a6bf908639c33c89c7cbd504fb9453 100644
@@ -123,10 +123,10 @@ index b6ed3e4ef276bb09a6a985dcc2e00f5c72fb8bef..2421c5dcf8f8a1b31e277e9c4f49c5f4
      crate::lower::fragment::fetch::plan_sample(cx)?;
      cx.precision.insert(PrecisionNote::ExtendedRangeFetch);
 diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-index 5df1940ceb3acff4770e5b7db92f45591c67d905..0d45125f35cbc6724a6cc1c9209b6ac1c2ff2a42 100644
+index 5df1940ceb3acff4770e5b7db92f45591c67d905..b12480c20e21297874b605a91e832a973cdcb8b9 100644
 --- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-@@ -416,18 +416,19 @@ pub fn graphics_state(
+@@ -416,18 +416,23 @@ pub fn graphics_state(
                              &r.color_attachments,
                              p,
                          );
@@ -135,7 +135,12 @@ index 5df1940ceb3acff4770e5b7db92f45591c67d905..0d45125f35cbc6724a6cc1c9209b6ac1
                              && color_writes::extended_unorm_blended(a)
                              && fs.is_some_and(|f| {
                                  let b = crate::pipeline::lower_inputs::ExtendedUnormBlend::of(a);
-                                 if !crate::pipeline::extended_blend::shader_blend_supported(
+-                                if !crate::pipeline::extended_blend::shader_blend_supported(
++                                if crate::pipeline::extended_blend::fixed_plane_multiply(
++                                    a.pixel_format,
++                                    &b,
++                                    p,
++                                ) || !crate::pipeline::extended_blend::shader_blend_supported(
                                      a.pixel_format,
                                      &b,
 -                                ) || !p.fields().enabled.features.contains(
@@ -149,7 +154,7 @@ index 5df1940ceb3acff4770e5b7db92f45591c67d905..0d45125f35cbc6724a6cc1c9209b6ac1
                                  let has_input = |slot: u32| {
                                      f.descriptors.iter().any(|desc| {
                                          desc.slot.kind
-@@ -436,30 +437,17 @@ pub fn graphics_state(
+@@ -436,30 +441,17 @@ pub fn graphics_state(
                                              )
                                      })
                                  };
@@ -190,7 +195,7 @@ index 5df1940ceb3acff4770e5b7db92f45591c67d905..0d45125f35cbc6724a6cc1c9209b6ac1
                                  a,
                                  first_alpha,
 diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
-index 4c3d760566589816ec460ac0d5d5ab83e2d2fac9..c74b98d6a0b5485685bd95799cbdb93ed2dce00d 100644
+index 4c3d760566589816ec460ac0d5d5ab83e2d2fac9..55430af7ba764d3d724c1e79d89e94b7448b5e5b 100644
 --- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
 +++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
 @@ -882,17 +882,19 @@ fn two_plane_targets_render_their_alpha_planes_past_the_last_attachment() {
@@ -473,7 +478,7 @@ index 4c3d760566589816ec460ac0d5d5ab83e2d2fac9..c74b98d6a0b5485685bd95799cbdb93e
              .expect_err("alpha plane past IN_PLACE_COLORS must refuse destination-over");
          assert!(
              matches!(&e, Error::Unsupported(u)
-@@ -1103,81 +1225,64 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
+@@ -1103,81 +1225,112 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
          c0.destination_rgb_blend_factor = F::Zero;
          c0.source_alpha_blend_factor = F::DestinationColor;
          c0.destination_alpha_blend_factor = F::Zero;
@@ -530,10 +535,51 @@ index 4c3d760566589816ec460ac0d5d5ab83e2d2fac9..c74b98d6a0b5485685bd95799cbdb93e
 -        c.alpha_blend_operation = op;
 -        let mut inputs = fragment_inputs(&r, &unordered);
 -        inputs.input_attachments = crate::pipeline::color_writes::input_attachments(
--            &r.color_attachments,
--            false,
++        c.source_rgb_blend_factor = F::DestinationColor;
++        c.destination_rgb_blend_factor = F::Zero;
++        c.rgb_blend_operation = O::Add;
++        c.source_alpha_blend_factor = F::DestinationColor;
++        c.destination_alpha_blend_factor = F::Zero;
++        c.alpha_blend_operation = O::Add;
++        let inputs = fragment_inputs(&r, &mvk);
++        let v = compile(&bc, "rt6_fill_vertex", &mvk).expect("vertex");
++        let f = compile_with(&bc, "rt6_fill_rgba16float", &mvk, &inputs)
++            .expect("fixed-function multiply");
++        assert!(f.interface.in_place_colors.is_empty());
++        assert!(f
++            .precision
++            .contains(&PrecisionNote::ExtendedRangeBlendWindow));
++        let l = link(&[&v, &f], &render(&r), &mvk).expect("multiply link");
++        let states = &l.graphics.as_ref().unwrap().color_attachments;
++        let rgb = states[0].unwrap().blend.unwrap();
++        assert_eq!(
++            (rgb.src_color, rgb.dst_color),
++            (V::SRC_ALPHA, V::ONE_MINUS_SRC_COLOR)
++        );
++        assert_eq!((rgb.src_alpha, rgb.dst_alpha), (V::ZERO, V::ZERO));
++        let alpha = states[1].unwrap().blend.unwrap();
++        assert_eq!((alpha.src_color, alpha.dst_color), (V::DST_COLOR, V::ZERO));
++        let w = relocate(&f, &l.table).expect("relocate");
++        check_words_valid(&w, &f.requirements, &mvk).expect("multiply L3");
++
++        // Fixed-function multiply MUST keep its Vulkan blend state even when the fragment
++        // shader explicitly reads color 0 through an input attachment (`[[color(0)]]`).
++        let fetch_bc = llvm_assemble(&engine_dir().join("fragment_fetch.ll"))
++            .expect("assemble fragment_fetch.ll");
++        let mut fetch_inputs = fragment_inputs(&r, unordered);
++        fetch_inputs.input_attachments = crate::pipeline::color_writes::input_attachments(
+             &r.color_attachments,
+             false,
 -            &unordered,
--        );
++            unordered,
++        );
++        let f_fetch = compile_with(&fetch_bc, "fetch_ordered", unordered, &fetch_inputs)
++            .expect("fixed-function multiply with explicit color 0 fetch");
++        assert_eq!(
++            f_fetch.interface.in_place_colors,
++            [0u32],
++            "explicit fetch reads color 0 in place"
+         );
 -        if name == "multiply" {
 -            inputs.input_attachments.clear();
 -            let v = compile(&bc, "rt6_fill_vertex", &unordered).expect("vertex");
@@ -559,36 +605,39 @@ index 4c3d760566589816ec460ac0d5d5ab83e2d2fac9..c74b98d6a0b5485685bd95799cbdb93e
 -        }
 -        let e = compile_with(&bc, "rt6_fill_rgba16float", &unordered, &inputs)
 -            .expect_err("unordered device must refuse shader blend");
--        assert!(
+         assert!(
 -            matches!(&e, Error::Unsupported(u)
 -                if u.cause == Some(Cause::Format(FormatCause::TwoPlaneBlend))),
 -            "unordered {name}: {e:?}"
-+        c.source_rgb_blend_factor = F::DestinationColor;
-+        c.destination_rgb_blend_factor = F::Zero;
-+        c.rgb_blend_operation = O::Add;
-+        c.source_alpha_blend_factor = F::DestinationColor;
-+        c.destination_alpha_blend_factor = F::Zero;
-+        c.alpha_blend_operation = O::Add;
-+        let inputs = fragment_inputs(&r, &mvk);
-+        let v = compile(&bc, "rt6_fill_vertex", &mvk).expect("vertex");
-+        let f = compile_with(&bc, "rt6_fill_rgba16float", &mvk, &inputs)
-+            .expect("fixed-function multiply");
-+        assert!(f.interface.in_place_colors.is_empty());
-+        assert!(f
-+            .precision
-+            .contains(&PrecisionNote::ExtendedRangeBlendWindow));
-+        let l = link(&[&v, &f], &render(&r), &mvk).expect("multiply link");
-+        let states = &l.graphics.as_ref().unwrap().color_attachments;
-+        let rgb = states[0].unwrap().blend.unwrap();
++            f_fetch
++                .interface
++                .descriptors
++                .iter()
++                .any(|desc| desc.slot.kind == ResourceKind::InputAttachment(0)),
++            "explicit fetch binds color 0 input attachment"
+         );
++        assert!(
++            f_fetch
++                .precision
++                .contains(&PrecisionNote::ExtendedRangeBlendWindow),
++            "fixed-function multiply notes ExtendedRangeBlendWindow"
++        );
++        let l_fetch = link(&[&v_unordered, &f_fetch], &render(&r), unordered)
++            .expect("multiply with fetch link");
++        let states = &l_fetch.graphics.as_ref().unwrap().color_attachments;
++        let rgb = states[0]
++            .unwrap()
++            .blend
++            .expect("fixed-function multiply must preserve Vulkan blend state");
 +        assert_eq!(
 +            (rgb.src_color, rgb.dst_color),
 +            (V::SRC_ALPHA, V::ONE_MINUS_SRC_COLOR)
-         );
++        );
 +        assert_eq!((rgb.src_alpha, rgb.dst_alpha), (V::ZERO, V::ZERO));
 +        let alpha = states[1].unwrap().blend.unwrap();
 +        assert_eq!((alpha.src_color, alpha.dst_color), (V::DST_COLOR, V::ZERO));
-+        let w = relocate(&f, &l.table).expect("relocate");
-+        check_words_valid(&w, &f.requirements, &mvk).expect("multiply L3");
++        let w = relocate(&f_fetch, &l_fetch.table).expect("relocate");
++        check_words_valid(&w, &f_fetch.requirements, unordered).expect("multiply with fetch L3");
      }
  
      // 4. `BGR10_XR` clip-mask multiply (`DestinationColor`/`Zero`) and `ReverseSubtract`:
@@ -599,7 +648,7 @@ index 4c3d760566589816ec460ac0d5d5ab83e2d2fac9..c74b98d6a0b5485685bd95799cbdb93e
      for (name, src, dst, op) in [
          ("multiply", F::DestinationColor, F::Zero, O::Add),
          ("reverse-subtract", F::One, F::One, O::ReverseSubtract),
-@@ -1188,46 +1293,57 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
+@@ -1188,46 +1341,57 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
          c.destination_rgb_blend_factor = dst;
          c.rgb_blend_operation = op;
  
