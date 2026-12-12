@@ -21,35 +21,35 @@ Keep the existing FormatCause::TwoPlaneBlend refusal whenever the
 runtime cannot order overlapping primitives within a draw (dynamic
 rendering / unordered feedback-loop passes with empty input_attachments,
 bare passes, multisampled passes without raster-order, arrayed fetches,
-or alpha planes past IN_PLACE_COLORS). Bump SEMANTICS_VERSION to 2427.
+or alpha planes past IN_PLACE_COLORS). Bump SEMANTICS_VERSION to 2434.
 
 Upstream-Status: Pending
 Signed-off-by: google-labs-stitch[bot] <315546542+google-labs-stitch[bot]@users.noreply.github.com>
 ---
  crates/metal2vulkan/src/cache/mod.rs          |   2 +-
- .../lower/stage_io/extended_unorm_color.rs    |  38 ++-
- .../src/pipeline/link/graphics.rs             |  38 +--
- .../tests/engine_extended_range/targets.rs    | 296 +++++++++++-------
- 4 files changed, 222 insertions(+), 152 deletions(-)
+ .../lower/stage_io/extended_unorm_color.rs    |  38 +-
+ .../src/pipeline/link/graphics.rs             |  38 +-
+ .../tests/engine_extended_range/targets.rs    | 380 ++++++++++++------
+ 4 files changed, 288 insertions(+), 170 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 5269245cf2d8f44cc3795fb87933964fd00ce529..20d0d53fd7e15d364c3e2c79c67ffd9af352497f 100644
+index 074052a42933be7bfbee78f1bf9d222a150f6855..ab70f71d51a6bf908639c33c89c7cbd504fb9453 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2426;
-+pub const SEMANTICS_VERSION: u32 = 2427;
+-pub const SEMANTICS_VERSION: u32 = 2433;
++pub const SEMANTICS_VERSION: u32 = 2434;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
 diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
-index d8e76459a3da42b7e19bb663c305405fe55640f2..59adf6d8cfdfb5605b4fefecd0c2a9c6da10aa29 100644
+index b6ed3e4ef276bb09a6a985dcc2e00f5c72fb8bef..2421c5dcf8f8a1b31e277e9c4f49c5f46d3bd09d 100644
 --- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 +++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
-@@ -56,10 +56,11 @@ use crate::spirv::ids::Value;
+@@ -58,10 +58,11 @@ use crate::spirv::ids::Value;
  use crate::spirv::ir::{BinOp, ConvOp, GlslOp, Type};
  
  /// Plan for a color attachment (`RGB10A8_2P_XR10` or `BGR10_XR`) whose RGB blend is computed in
@@ -65,7 +65,7 @@ index d8e76459a3da42b7e19bb663c305405fe55640f2..59adf6d8cfdfb5605b4fefecd0c2a9c6
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
  pub struct ShaderBlend {
      /// Fields of the attachment's color plane (`Fields::Ten`).
-@@ -125,12 +126,15 @@ fn refused_blend(e: ExtendedUnormColor) -> Error {
+@@ -127,12 +128,15 @@ fn refused_blend(e: ExtendedUnormColor) -> Error {
  }
  
  /// Plan a shader-emulated RGB blend for color attachment `color` (`RGB10A8_2P_XR10` or
@@ -87,7 +87,7 @@ index d8e76459a3da42b7e19bb663c305405fe55640f2..59adf6d8cfdfb5605b4fefecd0c2a9c6
  fn plan_shader_blend(
      cx: &mut SelectCx<'_>,
      color: u32,
-@@ -143,8 +147,13 @@ fn plan_shader_blend(
+@@ -145,8 +149,13 @@ fn plan_shader_blend(
      if e.plane.is_some() && cx.inputs.multisampled {
          return Err(Unsupported::format_use(FormatCause::TwoPlaneSamples).into());
      }
@@ -103,7 +103,7 @@ index d8e76459a3da42b7e19bb663c305405fe55640f2..59adf6d8cfdfb5605b4fefecd0c2a9c6
          return Err(refused_blend(e));
      }
      if cx.inputs.arrayed_fetches.contains(&color)
-@@ -164,6 +173,7 @@ fn plan_shader_blend(
+@@ -166,6 +175,7 @@ fn plan_shader_blend(
      } else {
          None
      };
@@ -111,7 +111,7 @@ index d8e76459a3da42b7e19bb663c305405fe55640f2..59adf6d8cfdfb5605b4fefecd0c2a9c6
      cx.families
          .fragment
          .inputs
-@@ -172,6 +182,10 @@ fn plan_shader_blend(
+@@ -174,6 +184,10 @@ fn plan_shader_blend(
          cx.families.fragment.inputs.insert(slot, SampledType::Float);
      }
      cx.families.fragment.in_place_colors.insert(color, false);
@@ -123,10 +123,10 @@ index d8e76459a3da42b7e19bb663c305405fe55640f2..59adf6d8cfdfb5605b4fefecd0c2a9c6
      crate::lower::fragment::fetch::plan_sample(cx)?;
      cx.precision.insert(PrecisionNote::ExtendedRangeFetch);
 diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-index b6daac0817b8f7f038ec1c9e96cb583d444ddacd..706802191a79c6d39a1e8ee902574ea721255a75 100644
+index 5df1940ceb3acff4770e5b7db92f45591c67d905..0d45125f35cbc6724a6cc1c9209b6ac1c2ff2a42 100644
 --- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-@@ -415,18 +415,19 @@ pub fn graphics_state(
+@@ -416,18 +416,19 @@ pub fn graphics_state(
                              &r.color_attachments,
                              p,
                          );
@@ -149,7 +149,7 @@ index b6daac0817b8f7f038ec1c9e96cb583d444ddacd..706802191a79c6d39a1e8ee902574ea7
                                  let has_input = |slot: u32| {
                                      f.descriptors.iter().any(|desc| {
                                          desc.slot.kind
-@@ -435,30 +436,17 @@ pub fn graphics_state(
+@@ -436,30 +437,17 @@ pub fn graphics_state(
                                              )
                                      })
                                  };
@@ -190,10 +190,10 @@ index b6daac0817b8f7f038ec1c9e96cb583d444ddacd..706802191a79c6d39a1e8ee902574ea7
                                  a,
                                  first_alpha,
 diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
-index f24b49a0fd32ae6eca5b219c75936f390ebf0d49..ff2a01ae8235a5ae0f3f81a9e03e597742d11dc2 100644
+index 4c3d760566589816ec460ac0d5d5ab83e2d2fac9..c74b98d6a0b5485685bd95799cbdb93ed2dce00d 100644
 --- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
 +++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
-@@ -882,16 +882,18 @@ fn two_plane_targets_render_their_alpha_planes_past_the_last_attachment() {
+@@ -882,17 +882,19 @@ fn two_plane_targets_render_their_alpha_planes_past_the_last_attachment() {
  /// Uncovered RGB blends on `RGB10A8_2P_XR10` (such as Core Animation's clip-mask multiply
  /// `DestinationColor`/`Zero`, `DestinationOver`, `SourceAtop`, `Screen`, `ReverseSubtract`,
  /// `Min`, and `Max`) and `BGR10_XR` lower in the fragment shader ONLY when the active render path
@@ -207,10 +207,12 @@ index f24b49a0fd32ae6eca5b219c75936f390ebf0d49..ff2a01ae8235a5ae0f3f81a9e03e5977
  ///
  /// Paths without that ordering guarantee — dynamic rendering / feedback-loop paths with empty
 -/// `input_attachments`, devices lacking `RasterizationOrderColorAttachmentAccess`, arrayed
--/// fetches, or alpha planes past `IN_PLACE_COLORS` — retain the existing pipeline refusal.
+-/// fetches, or alpha planes past `IN_PLACE_COLORS` — refuse shader blending. Devices lacking
+-/// the feature can still multiply a two-plane target using fixed-function blending.
 +/// `input_attachments` (even with `AttachmentFeedbackLoopLayout`), `bare` passes, arrayed fetches,
-+/// multisampled unordered passes, or alpha planes past `IN_PLACE_COLORS` — retain the existing
-+/// pipeline refusal.
++/// multisampled unordered passes, or alpha planes past `IN_PLACE_COLORS` — refuse shader blending.
++/// Devices lacking `RasterizationOrderColorAttachmentAccess` can still multiply a two-plane target
++/// using fixed-function blending.
  #[test]
 -fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
 -    use crate::device::requirements::VkFeature;
@@ -219,7 +221,7 @@ index f24b49a0fd32ae6eca5b219c75936f390ebf0d49..ff2a01ae8235a5ae0f3f81a9e03e5977
      use crate::metal::{BlendFactor as F, BlendOperation as O};
      use crate::pipeline::artifact::PrecisionNote;
      use crate::pipeline::sym::{PushField, ResourceKind};
-@@ -959,19 +961,68 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
+@@ -960,19 +962,68 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
          ),
      ];
  
@@ -301,7 +303,7 @@ index f24b49a0fd32ae6eca5b219c75936f390ebf0d49..ff2a01ae8235a5ae0f3f81a9e03e5977
      for (name, src, dst, op, needs_alpha, want_plane_blend) in cases {
          let mut r = RenderLinkInputs::new();
          let mut c0 = ColorAttachmentDescriptor::new(PixelFormat::RGB10A82PXR10);
-@@ -986,13 +1037,14 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
+@@ -987,13 +1038,14 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
          r.color_attachments[1] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float));
          r.color_attachments[2] = Some(ColorAttachmentDescriptor::new(PixelFormat::R32Float));
  
@@ -319,7 +321,7 @@ index f24b49a0fd32ae6eca5b219c75936f390ebf0d49..ff2a01ae8235a5ae0f3f81a9e03e5977
              .unwrap_or_else(|e| panic!("ordered {name}: {e}"));
          assert_eq!(f.interface.in_place_colors, [0u32], "ordered {name}");
          assert!(
-@@ -1007,19 +1059,19 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
+@@ -1008,19 +1060,19 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
                  .contains(&PrecisionNote::UnorderedFetchWithinDraw),
              "ordered {name}: primitive-order reads are guaranteed"
          );
@@ -343,7 +345,7 @@ index f24b49a0fd32ae6eca5b219c75936f390ebf0d49..ff2a01ae8235a5ae0f3f81a9e03e5977
              .unwrap_or_else(|e| panic!("ordered {name} link: {e}"));
          let states = &l.graphics.as_ref().expect("graphics").color_attachments;
          assert_eq!(states.len(), 4, "ordered {name}");
-@@ -1037,15 +1089,13 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
+@@ -1038,15 +1090,13 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
          );
          for s in [&*v_ordered, &*f] {
              let w = relocate(s, &l.table).expect("relocate");
@@ -363,21 +365,31 @@ index f24b49a0fd32ae6eca5b219c75936f390ebf0d49..ff2a01ae8235a5ae0f3f81a9e03e5977
              .expect_err("without input_attachments must refuse");
          assert!(
              matches!(&e, Error::Unsupported(u)
-@@ -1053,16 +1103,59 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
+@@ -1054,16 +1104,88 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
              "bare {name}: {e:?}"
          );
  
 -        // With arrayed fetch on color 0, input attachments cannot serve it: must stay refused.
 +        // Unordered feedback-loop (empty input_attachments, even with AttachmentFeedbackLoopLayout):
-+        // MUST refuse because separate_fetch_triangles requires own_inputs().
++        // fixed_plane_multiply covers RGB10A8_2P_XR10 multiply without input attachments; all other
++        // uncovered blends MUST refuse because separate_fetch_triangles requires own_inputs().
 +        let loop_inputs = fragment_inputs(&r, feedback_loop);
-+        let e = compile_with(&bc, "rt6_fill_rgba16float", feedback_loop, &loop_inputs)
-+            .expect_err("unordered feedback-loop must refuse");
-+        assert!(
-+            matches!(&e, Error::Unsupported(u)
-+                if u.cause == Some(Cause::Format(FormatCause::TwoPlaneBlend))),
-+            "feedback-loop {name}: {e:?}"
-+        );
++        if name == "multiply" {
++            let f_loop = compile_with(&bc, "rt6_fill_rgba16float", feedback_loop, &loop_inputs)
++                .expect("fixed-function multiply on feedback-loop");
++            assert!(f_loop.interface.in_place_colors.is_empty());
++            assert!(f_loop
++                .precision
++                .contains(&PrecisionNote::ExtendedRangeBlendWindow));
++        } else {
++            let e = compile_with(&bc, "rt6_fill_rgba16float", feedback_loop, &loop_inputs)
++                .expect_err("unordered feedback-loop must refuse");
++            assert!(
++                matches!(&e, Error::Unsupported(u)
++                    if u.cause == Some(Cause::Format(FormatCause::TwoPlaneBlend))),
++                "feedback-loop {name}: {e:?}"
++            );
++        }
 +
 +        // Arrayed fetch on color 0: input attachments cannot serve it, must refuse.
          let mut arrayed_inputs = inputs.clone();
@@ -391,8 +403,9 @@ index f24b49a0fd32ae6eca5b219c75936f390ebf0d49..ff2a01ae8235a5ae0f3f81a9e03e5977
              "arrayed {name}: {e:?}"
          );
 +
-+        // Path 2: Single-sample unordered own-inputs without raster-order (paired with
-+        // separate_fetch_triangles in the runtime).
++        // Path 2: Without raster-order. RGB10A8_2P_XR10 multiply uses fixed-function blending
++        // (`fixed_plane_multiply`), while all other uncovered blends use single-sample unordered
++        // own-inputs (paired with separate_fetch_triangles in the runtime).
 +        let mut u_inputs = fragment_inputs(&r, unordered);
 +        u_inputs.input_attachments = crate::pipeline::color_writes::input_attachments(
 +            &r.color_attachments,
@@ -401,22 +414,40 @@ index f24b49a0fd32ae6eca5b219c75936f390ebf0d49..ff2a01ae8235a5ae0f3f81a9e03e5977
 +        );
 +        let f_u = compile_with(&bc, "rt6_fill_rgba16float", unordered, &u_inputs)
 +            .unwrap_or_else(|e| panic!("unordered {name}: {e}"));
-+        assert_eq!(f_u.interface.in_place_colors, [0u32], "unordered {name}");
-+        assert!(has_input(&f_u, 0), "unordered {name}: color plane input");
-+        assert_eq!(
-+            has_input(&f_u, 3),
-+            needs_alpha,
-+            "unordered {name}: alpha plane input"
-+        );
-+        assert!(
-+            f_u.precision
-+                .contains(&PrecisionNote::UnorderedFetchWithinDraw),
-+            "unordered {name}: notes UnorderedFetchWithinDraw"
-+        );
 +        let l_u = link(&[&v_unordered, &f_u], &render(&r), unordered)
 +            .unwrap_or_else(|e| panic!("unordered {name} link: {e}"));
-+        let s0_u = l_u.graphics.as_ref().expect("graphics").color_attachments[0].unwrap();
-+        assert!(s0_u.blend.is_none(), "unordered {name}: shader-blended");
++        if name == "multiply" {
++            assert!(f_u.interface.in_place_colors.is_empty(), "unordered {name}");
++            assert!(
++                f_u.precision
++                    .contains(&PrecisionNote::ExtendedRangeBlendWindow),
++                "unordered {name}: notes ExtendedRangeBlendWindow"
++            );
++            let states = &l_u.graphics.as_ref().expect("graphics").color_attachments;
++            let rgb = states[0].unwrap().blend.unwrap();
++            assert_eq!(
++                (rgb.src_color, rgb.dst_color),
++                (V::SRC_ALPHA, V::ONE_MINUS_SRC_COLOR)
++            );
++            assert_eq!((rgb.src_alpha, rgb.dst_alpha), (V::ZERO, V::ZERO));
++            let alpha = states[3].unwrap().blend.unwrap();
++            assert_eq!((alpha.src_color, alpha.dst_color), (V::DST_COLOR, V::ZERO));
++        } else {
++            assert_eq!(f_u.interface.in_place_colors, [0u32], "unordered {name}");
++            assert!(has_input(&f_u, 0), "unordered {name}: color plane input");
++            assert_eq!(
++                has_input(&f_u, 3),
++                needs_alpha,
++                "unordered {name}: alpha plane input"
++            );
++            assert!(
++                f_u.precision
++                    .contains(&PrecisionNote::UnorderedFetchWithinDraw),
++                "unordered {name}: notes UnorderedFetchWithinDraw"
++            );
++            let s0_u = l_u.graphics.as_ref().expect("graphics").color_attachments[0].unwrap();
++            assert!(s0_u.blend.is_none(), "unordered {name}: shader-blended");
++        }
 +        for s in [&*v_unordered, &*f_u] {
 +            let w = relocate(s, &l_u.table).expect("relocate");
 +            check_words_valid(&w, &s.requirements, unordered)
@@ -425,7 +456,7 @@ index f24b49a0fd32ae6eca5b219c75936f390ebf0d49..ff2a01ae8235a5ae0f3f81a9e03e5977
      }
  
      // 2. When 4 color attachments push the alpha plane to attachment 4 (`>= IN_PLACE_COLORS`),
-@@ -1081,13 +1174,13 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
+@@ -1082,13 +1204,13 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
          c0.destination_rgb_blend_factor = F::One;
          c0.source_alpha_blend_factor = F::OneMinusDestinationAlpha;
          c0.destination_alpha_blend_factor = F::One;
@@ -442,7 +473,7 @@ index f24b49a0fd32ae6eca5b219c75936f390ebf0d49..ff2a01ae8235a5ae0f3f81a9e03e5977
              .expect_err("alpha plane past IN_PLACE_COLORS must refuse destination-over");
          assert!(
              matches!(&e, Error::Unsupported(u)
-@@ -1102,58 +1195,22 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
+@@ -1103,81 +1225,64 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
          c0.destination_rgb_blend_factor = F::Zero;
          c0.source_alpha_blend_factor = F::DestinationColor;
          c0.destination_alpha_blend_factor = F::Zero;
@@ -477,8 +508,20 @@ index f24b49a0fd32ae6eca5b219c75936f390ebf0d49..ff2a01ae8235a5ae0f3f81a9e03e5977
 -        "moltenvk-m3 lacks RasterizationOrderColorAttachmentAccess"
 -    );
 -    for (name, src, dst, op, _, _) in cases {
--        let mut r = pipeline_of(PixelFormat::RGB10A82PXR10, ColorWriteMask::ALL, true);
--        let c = r.color_attachments[0].as_mut().unwrap();
++    // 3. Profile WITHOUT `RasterizationOrderColorAttachmentAccess` (`moltenvk-m3`):
++    //    `RGB10A8_2P_XR10` multiply compiles via fixed-function blending even without
++    //    `input_attachments`.
++    {
++        let mvk = venue("moltenvk-m3");
++        assert!(
++            !mvk.fields()
++                .enabled
++                .features
++                .contains(&VkFeature::RasterizationOrderColorAttachmentAccess),
++            "moltenvk-m3 lacks RasterizationOrderColorAttachmentAccess"
++        );
+         let mut r = pipeline_of(PixelFormat::RGB10A82PXR10, ColorWriteMask::ALL, true);
+         let c = r.color_attachments[0].as_mut().unwrap();
 -        c.source_rgb_blend_factor = src;
 -        c.destination_rgb_blend_factor = dst;
 -        c.rgb_blend_operation = op;
@@ -491,25 +534,72 @@ index f24b49a0fd32ae6eca5b219c75936f390ebf0d49..ff2a01ae8235a5ae0f3f81a9e03e5977
 -            false,
 -            &unordered,
 -        );
+-        if name == "multiply" {
+-            inputs.input_attachments.clear();
+-            let v = compile(&bc, "rt6_fill_vertex", &unordered).expect("vertex");
+-            let f = compile_with(&bc, "rt6_fill_rgba16float", &unordered, &inputs)
+-                .expect("fixed-function multiply");
+-            assert!(f.interface.in_place_colors.is_empty());
+-            assert!(f
+-                .precision
+-                .contains(&PrecisionNote::ExtendedRangeBlendWindow));
+-            let l = link(&[&v, &f], &render(&r), &unordered).expect("multiply link");
+-            let states = &l.graphics.as_ref().unwrap().color_attachments;
+-            let rgb = states[0].unwrap().blend.unwrap();
+-            assert_eq!(
+-                (rgb.src_color, rgb.dst_color),
+-                (V::SRC_ALPHA, V::ONE_MINUS_SRC_COLOR)
+-            );
+-            assert_eq!((rgb.src_alpha, rgb.dst_alpha), (V::ZERO, V::ZERO));
+-            let alpha = states[1].unwrap().blend.unwrap();
+-            assert_eq!((alpha.src_color, alpha.dst_color), (V::DST_COLOR, V::ZERO));
+-            let w = relocate(&f, &l.table).expect("relocate");
+-            check_words_valid(&w, &f.requirements, &unordered).expect("multiply L3");
+-            continue;
+-        }
 -        let e = compile_with(&bc, "rt6_fill_rgba16float", &unordered, &inputs)
 -            .expect_err("unordered device must refuse shader blend");
 -        assert!(
 -            matches!(&e, Error::Unsupported(u)
 -                if u.cause == Some(Cause::Format(FormatCause::TwoPlaneBlend))),
 -            "unordered {name}: {e:?}"
--        );
--    }
--
--    // 4. `BGR10_XR` clip-mask multiply (`DestinationColor`/`Zero`) and `ReverseSubtract`:
++        c.source_rgb_blend_factor = F::DestinationColor;
++        c.destination_rgb_blend_factor = F::Zero;
++        c.rgb_blend_operation = O::Add;
++        c.source_alpha_blend_factor = F::DestinationColor;
++        c.destination_alpha_blend_factor = F::Zero;
++        c.alpha_blend_operation = O::Add;
++        let inputs = fragment_inputs(&r, &mvk);
++        let v = compile(&bc, "rt6_fill_vertex", &mvk).expect("vertex");
++        let f = compile_with(&bc, "rt6_fill_rgba16float", &mvk, &inputs)
++            .expect("fixed-function multiply");
++        assert!(f.interface.in_place_colors.is_empty());
++        assert!(f
++            .precision
++            .contains(&PrecisionNote::ExtendedRangeBlendWindow));
++        let l = link(&[&v, &f], &render(&r), &mvk).expect("multiply link");
++        let states = &l.graphics.as_ref().unwrap().color_attachments;
++        let rgb = states[0].unwrap().blend.unwrap();
++        assert_eq!(
++            (rgb.src_color, rgb.dst_color),
++            (V::SRC_ALPHA, V::ONE_MINUS_SRC_COLOR)
+         );
++        assert_eq!((rgb.src_alpha, rgb.dst_alpha), (V::ZERO, V::ZERO));
++        let alpha = states[1].unwrap().blend.unwrap();
++        assert_eq!((alpha.src_color, alpha.dst_color), (V::DST_COLOR, V::ZERO));
++        let w = relocate(&f, &l.table).expect("relocate");
++        check_words_valid(&w, &f.requirements, &mvk).expect("multiply L3");
+     }
+ 
+     // 4. `BGR10_XR` clip-mask multiply (`DestinationColor`/`Zero`) and `ReverseSubtract`:
 -    //    succeeds with ordered `input_attachments`, refuses without `input_attachments` or
 -    //    without `RasterizationOrderColorAttachmentAccess`.
-+    // 3. `BGR10_XR` clip-mask multiply (`DestinationColor`/`Zero`) and `ReverseSubtract`:
 +    //    succeed on ordered own-inputs and single-sample unordered own-inputs; refuse bare,
 +    //    unordered feedback-loop, and multisampled unordered passes.
      for (name, src, dst, op) in [
          ("multiply", F::DestinationColor, F::Zero, O::Add),
          ("reverse-subtract", F::One, F::One, O::ReverseSubtract),
-@@ -1164,46 +1221,57 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
+@@ -1188,46 +1293,57 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
          c.destination_rgb_blend_factor = dst;
          c.rgb_blend_operation = op;
  
