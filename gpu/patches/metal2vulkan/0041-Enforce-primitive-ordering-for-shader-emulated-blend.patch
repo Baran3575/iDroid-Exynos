@@ -154,10 +154,10 @@ index b082a777beefc01af2771dda6e4cab9af9b69ce5..6e0978232d3b296612f19b361aec81a9
          // makes such a texture.
          if draws.planes && core.planes_layout.is_none() {
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 7238d72deccfb528e42bad10cc61d7aceafc9269..2fd673b98ed7ee5a856d8ee88ccc60e208ded2cd 100644
+index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..9515ee6f8492514199df266ef3506e21fd073dd4 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -3624,75 +3624,116 @@ impl RenderCommandEncoder {
+@@ -3829,75 +3829,116 @@ impl RenderCommandEncoder {
                  Some((buffer, reached, place, vk::IndexType::from_raw(ty.as_raw())))
              }
          };
@@ -327,7 +327,7 @@ index 7238d72deccfb528e42bad10cc61d7aceafc9269..2fd673b98ed7ee5a856d8ee88ccc60e2
          }
          let index_buffer = index.map(|(buffer, ..)| buffer);
          if self.dirty_offsets != [0; TABLES] {
-@@ -5909,3 +5950,525 @@ pub(crate) fn viewport_pixels(v: &Viewport, extent: [u32; 2]) -> [[u32; 2]; 2] {
+@@ -6253,3 +6294,525 @@ pub(crate) fn viewport_pixels(v: &Viewport, extent: [u32; 2]) -> [[u32; 2]; 2] {
          axis(v.origin_y, v.height, extent[1]),
      ]
  }
