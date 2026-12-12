@@ -82,24 +82,32 @@ commits() {
 run_tests() {
     local failed=0 llvm_env=
     require_sources
-    # metal2vulkan's .ll fixtures use LLVM 22 syntax; if the host has an older llvm-as on PATH
-    # and the caller did not override METAL2VULKAN_LLVM_AS, disable llvm-as so those fixtures
-    # skip visibly rather than failing with syntax errors.
-    if [ -z "${METAL2VULKAN_LLVM_AS:-}" ]; then
-        llvm_env=/nonexistent
-    else
+    # Portable `.ll` fixtures require LLVM 21+ `llvm-as`. Prefer an explicit
+    # METAL2VULKAN_LLVM_AS override, then versioned `llvm-as-21`, then `llvm-as` on PATH,
+    # and require pinned LLVM so portable fixtures always run rather than skipping silently.
+    if [ -n "${METAL2VULKAN_LLVM_AS:-}" ]; then
         llvm_env=$METAL2VULKAN_LLVM_AS
+    elif command -v llvm-as-21 >/dev/null 2>&1; then
+        llvm_env=$(command -v llvm-as-21)
+    elif command -v llvm-as >/dev/null 2>&1; then
+        llvm_env=$(command -v llvm-as)
+    else
+        echo "test-gpu-patches.sh: llvm-as-21 or llvm-as not found (install llvm-21 or set METAL2VULKAN_LLVM_AS)" >&2
+        return 1
     fi
-    echo "== metal2vulkan: device, golden_hashes, public_fixtures_engine"
+    echo "== metal2vulkan: device, golden_hashes, public_fixtures_engine (llvm-as=$llvm_env)"
     if ! (cd "$SRC/metal2vulkan" && \
         CARGO_TARGET_DIR="$SRC/target-metal2vulkan" \
         METAL2VULKAN_LLVM_AS="$llvm_env" \
+        METAL2VULKAN_TEST_REQUIRE_PINNED_LLVM=1 \
         cargo test -p metal2vulkan --lib device:: -- --quiet && \
         CARGO_TARGET_DIR="$SRC/target-metal2vulkan" \
         METAL2VULKAN_LLVM_AS="$llvm_env" \
+        METAL2VULKAN_TEST_REQUIRE_PINNED_LLVM=1 \
         cargo test -p metal2vulkan --lib tests::golden_hashes -- --quiet && \
         CARGO_TARGET_DIR="$SRC/target-metal2vulkan" \
         METAL2VULKAN_LLVM_AS="$llvm_env" \
+        METAL2VULKAN_TEST_REQUIRE_PINNED_LLVM=1 \
         cargo test -p metal2vulkan --lib tests::public_fixtures_engine -- --quiet); then
         failed=1
     fi

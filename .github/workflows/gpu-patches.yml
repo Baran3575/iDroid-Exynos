@@ -42,6 +42,7 @@ permissions:
 
 env:
   NDK_VERSION: 29.0.14206865
+  VULKAN_SDK_VERSION: 1.4.363.1
 
 jobs:
   series:
@@ -57,11 +58,38 @@ jobs:
             build/gpu-patches/target-metal2vulkan
             build/gpu-patches/target-reims-vgpu
             build/gpu-patches/reims-vgpu/target/aarch64-linux-android
-          key: gpu-patches-v2-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**', 'gpu/host/**') }}
-          restore-keys: gpu-patches-v2-
+            build/gpu-patches/spirv-tools
+          key: gpu-patches-v3-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**', 'gpu/host/**') }}
+          restore-keys: gpu-patches-v3-
       - name: Host tools and Android NDK
         run: |
-          command -v spirv-val >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q spirv-tools; }
+          set -euo pipefail
+          # Pinned LLVM 21 assembler for portable `.ll` shader fixtures.
+          if ! command -v llvm-as-21 >/dev/null 2>&1; then
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+              | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+            echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
+              | sudo tee /etc/apt/sources.list.d/llvm-21.list >/dev/null
+            sudo apt-get update -q
+            sudo apt-get install -y -q llvm-21
+          fi
+          llvm-as-21 --version
+          echo "METAL2VULKAN_LLVM_AS=$(command -v llvm-as-21)" >> "$GITHUB_ENV"
+          echo "METAL2VULKAN_TEST_REQUIRE_PINNED_LLVM=1" >> "$GITHUB_ENV"
+
+          # Current SPIRV-Tools (Ubuntu 24.04's spirv-tools 2025.1~rc1 has a false-positive
+          # VUID-CullPrimitiveEXT-CullPrimitiveEXT-07036 rejection on mesh shader fixtures).
+          SPIRV_BIN="$PWD/build/gpu-patches/spirv-tools/$VULKAN_SDK_VERSION/bin"
+          if [ ! -x "$SPIRV_BIN/spirv-val" ]; then
+            mkdir -p "$SPIRV_BIN"
+            curl -fsSL "https://sdk.lunarg.com/sdk/download/$VULKAN_SDK_VERSION/linux/vulkansdk-linux-x86_64-$VULKAN_SDK_VERSION.tar.xz" \
+              | tar -xJf - -C "$SPIRV_BIN" --strip-components=3 --wildcards \
+                  '*/x86_64/bin/spirv-val' '*/x86_64/bin/spirv-dis' '*/x86_64/bin/spirv-as'
+          fi
+          "$SPIRV_BIN/spirv-val" --version
+          echo "$SPIRV_BIN" >> "$GITHUB_PATH"
+          echo "METAL2VULKAN_SPIRV_VAL=$SPIRV_BIN/spirv-val" >> "$GITHUB_ENV"
+
           NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
           [ -d "$NDK" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" >/dev/null
           test -d "$NDK"
