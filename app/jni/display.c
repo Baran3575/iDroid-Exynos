@@ -31,15 +31,18 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "../../kernel/cpu_topology.h"
 #include "../../kernel/display_link.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "iDroid", __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "iDroid", __VA_ARGS__)
 
 enum { kBuffers = 16 };
 struct Buffer {
   uint64_t id;
   AHardwareBuffer* buffer;
   uint32_t width, height;
+  uint64_t last_used;
 };
 
 // The layer, held by the surface it lies on and by each transaction whose end is yet to come
@@ -70,6 +73,8 @@ static int g_client = -1;                     // the host's connection
 static uint32_t g_generation;                 // of g_client
 static int g_on_screen;                       // a frame of this client's is the layer's buffer
 static uint32_t g_on_screen_seq;
+static uint64_t g_on_screen_id;
+static uint64_t g_buffer_use_seq;
 static uint32_t g_frame_width, g_frame_height;  // of the frame on the screen
 static int g_size_changed;                     // the frames' size is not the one last told
 static struct Buffer g_buffers[kBuffers];
@@ -192,7 +197,8 @@ static SetBufferWithRelease buffer_release_api(void) {  // g_lock held
 
 static void send_showing(void) {  // g_lock held
   if (g_client < 0) return;
-  struct DisplayPacket p = {kDisplayShowing, g_layer != NULL, buffer_release_api() != NULL, kDisplayVersion, 0};
+  uint32_t rate_mhz = g_rate > 0.0f ? (uint32_t)(g_rate * 1000.0f + 0.5f) : 0u;
+  struct DisplayPacket p = {kDisplayShowing, g_layer != NULL, buffer_release_api() != NULL, kDisplayVersion, rate_mhz};
   ssize_t sent;
   do sent = send(g_client, &p, sizeof p, MSG_NOSIGNAL | MSG_DONTWAIT);
   while (sent < 0 && errno == EINTR);
@@ -371,6 +377,8 @@ static void forget_buffers(void) {
   for (int i = 0; i < kBuffers; ++i) {
     if (g_buffers[i].buffer) AHardwareBuffer_release(g_buffers[i].buffer);
     g_buffers[i].buffer = NULL;
+    g_buffers[i].id = 0;
+    g_buffers[i].last_used = 0;
   }
 }
 
@@ -395,6 +403,7 @@ static void serve(int fd) {
   ++g_generation;
   pthread_mutex_unlock(&g_client_lock);
   g_on_screen = 0;
+  g_on_screen_id = 0;
   send_showing();
   pthread_mutex_unlock(&g_lock);
   LOGI("display link: the host is here");
@@ -430,14 +439,21 @@ static void serve(int fd) {
     if (p.magic == kDisplayBuffer) {
       if (fence >= 0) close(fence);
       AHardwareBuffer* buffer = NULL;
-      if (AHardwareBuffer_recvHandleFromUnixSocket(fd, &buffer) != 0 || !buffer) break;
+      errno = 0;
+      int recv_err = AHardwareBuffer_recvHandleFromUnixSocket(fd, &buffer);
+      if (recv_err != 0 || !buffer) {
+        LOGW("display link: AHardwareBuffer_recvHandleFromUnixSocket failed (status=%d, errno=%d: %s)", recv_err,
+             errno, strerror(errno));
+        break;
+      }
       pthread_mutex_lock(&g_lock);
-      int slot = -1;
-      for (int i = 0; i < kBuffers; ++i)
-        if (g_buffers[i].buffer && g_buffers[i].id == id) slot = i;
-      for (int i = 0; slot < 0 && i < kBuffers; ++i)
-        if (!g_buffers[i].buffer) slot = i;
-      if (slot < 0) slot = (int)(id % kBuffers);
+      struct DisplayCacheEntry entries[kBuffers];
+      for (int i = 0; i < kBuffers; ++i) {
+        entries[i].id = g_buffers[i].id;
+        entries[i].last_used = g_buffers[i].last_used;
+        entries[i].occupied = g_buffers[i].buffer != NULL;
+      }
+      int slot = display_cache_select_slot(entries, kBuffers, id, g_on_screen, g_on_screen_id);
       if (g_buffers[slot].buffer && g_buffers[slot].id == id) {
         // The same buffer again (the host forgets what this end knows while the panel has no
         // surface): the handle held stays. Both carry the buffer's id, which SurfaceFlinger
@@ -445,9 +461,10 @@ static void serve(int fd) {
         // new handle is sent as cached, and each frame in it would be lost ("invalid buffer id").
         AHardwareBuffer_release(buffer);
         g_buffers[slot].width = p.c, g_buffers[slot].height = p.d;
+        g_buffers[slot].last_used = ++g_buffer_use_seq;
       } else {
         if (g_buffers[slot].buffer) AHardwareBuffer_release(g_buffers[slot].buffer);
-        g_buffers[slot] = (struct Buffer){id, buffer, p.c, p.d};
+        g_buffers[slot] = (struct Buffer){id, buffer, p.c, p.d, ++g_buffer_use_seq};
       }
       pthread_mutex_unlock(&g_lock);
     } else if (p.magic == kDisplayFrame) {
@@ -462,8 +479,10 @@ static void serve(int fd) {
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
       int resized = 0;
       if (b && g_layer) {
+        b->last_used = ++g_buffer_use_seq;
         ++g_frames;
         apply(b->buffer, b->width, b->height, fence, p.c, p.d);
+        g_on_screen_id = id;
         resized = g_size_changed;
         g_size_changed = 0;
         pthread_mutex_unlock(&g_lock);
@@ -511,6 +530,7 @@ static void serve(int fd) {
     }
   }
   g_on_screen = 0;
+  g_on_screen_id = 0;
   // The size stays: it is the guest's panel, which a new host draws the same, and a panel laid
   // out while no frame is coming (the app coming back to the front) reads it. The next frame is
   // news either way.
@@ -522,62 +542,41 @@ static void serve(int fd) {
   LOGI("display link: the host is gone");
 }
 
-// Pins the calling thread to the performance clusters (every cpufreq policy faster than
-// the slowest by 10%), when there are at least four of those CPUs; a homogeneous host is
-// left alone. The mask is intersected with the thread's inherited affinity.
+// Pins the calling thread to the performance clusters discovered by kernel/cpu_topology.h
+// when there are at least four P-cores; a homogeneous host is left alone. The mask is
+// intersected with the thread's inherited affinity.
 static void pin_to_perf_cores(void) {
-  struct { long khz; cpu_set_t mask; } pols[16];
-  int npol = 0;
-  long min_khz = 0, max_khz = 0;
-  DIR* d = opendir("/sys/devices/system/cpu/cpufreq");
-  if (!d) return;
-  struct dirent* e;
-  while ((e = readdir(d)) != NULL && npol < 16) {
-    if (strncmp(e->d_name, "policy", 6) != 0) continue;
-    char path[256], buf[256];
-    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/cpuinfo_max_freq", e->d_name);
-    FILE* f = fopen(path, "r");
-    if (!f) continue;
-    long khz = 0;
-    if (fscanf(f, "%ld", &khz) != 1) khz = 0;
-    fclose(f);
-    if (khz <= 0) continue;
-    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/related_cpus", e->d_name);
-    f = fopen(path, "r");
-    if (!f) continue;
-    size_t n = fread(buf, 1, sizeof buf - 1, f);
-    fclose(f);
-    buf[n] = '\0';
-    pols[npol].khz = khz;
-    CPU_ZERO(&pols[npol].mask);
-    const char* p = buf;
-    while (*p) {
-      while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
-      if (!*p) break;
-      char* end = NULL;
-      long a = strtol(p, &end, 10);
-      if (end == p) break;
-      p = end;
-      long b = (*p == '-') ? strtol(p + 1, &end, 10) : a;
-      if (end > p) p = end;
-      for (long c = a; c <= b && c >= 0 && c < CPU_SETSIZE; ++c) CPU_SET((int)c, &pols[npol].mask);
-    }
-    if (CPU_COUNT(&pols[npol].mask) == 0) continue;
-    if (min_khz == 0 || khz < min_khz) min_khz = khz;
-    if (khz > max_khz) max_khz = khz;
-    ++npol;
+  struct CpuTopology topo;
+  cpu_topology_discover(&topo);
+  if (topo.nperflevels < 2 || topo.p_cpus < 4) {
+    LOGI("display link: P-core pinning inactive via %s (%d P / %d E, %d clusters)",
+         cpu_topology_source_name(topo.source), topo.p_cpus, topo.e_cpus, topo.clusters);
+    return;
   }
-  closedir(d);
-  if (npol < 2 || max_khz <= min_khz + min_khz / 10) return;
-  cpu_set_t want;
-  CPU_ZERO(&want);
-  for (int i = 0; i < npol; ++i)
-    if (pols[i].khz > min_khz + min_khz / 20) CPU_OR(&want, &want, &pols[i].mask);
-  if (CPU_COUNT(&want) < 4) return;
+  char p_str[64];
+  cpu_topology_format_mask(&topo.p_mask, p_str, sizeof p_str);
   cpu_set_t cur, eff;
-  if (sched_getaffinity(0, sizeof cur, &cur) != 0) return;
-  CPU_AND(&eff, &want, &cur);
-  if (CPU_COUNT(&eff) > 0) sched_setaffinity(0, sizeof eff, &eff);
+  CPU_ZERO(&cur);
+  CPU_ZERO(&eff);
+  if (sched_getaffinity(0, sizeof cur, &cur) != 0) {
+    LOGW("display link: sched_getaffinity failed (%s); P-cores via %s (%s)", strerror(errno),
+         cpu_topology_source_name(topo.source), p_str);
+    return;
+  }
+  CPU_AND(&eff, &topo.p_mask, &cur);
+  if (CPU_COUNT(&eff) <= 0) {
+    LOGW("display link: inherited affinity has no overlap with P-cores via %s (%s)",
+         cpu_topology_source_name(topo.source), p_str);
+    return;
+  }
+  if (sched_setaffinity(0, sizeof eff, &eff) != 0) {
+    LOGW("display link: sched_setaffinity(%s) failed (%s)", p_str, strerror(errno));
+    return;
+  }
+  char eff_str[64];
+  cpu_topology_format_mask(&eff, eff_str, sizeof eff_str);
+  LOGI("display link: pinned to P-cores via %s (CPUs %s, %d P / %d E, %d clusters)",
+       cpu_topology_source_name(topo.source), eff_str, topo.p_cpus, topo.e_cpus, topo.clusters);
 }
 
 static void* listen_main(void* arg) {
@@ -611,7 +610,7 @@ static void* listen_main(void* arg) {
 }
 
 // The surface the layer lies on (null: none), from the panel's view.
-JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env, jclass cls, jobject surface) {
+JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env, jclass cls, jobject surface) {
   if (g_vm == NULL) (*env)->GetJavaVM(env, &g_vm);
   if (g_display_link == NULL) g_display_link = (jclass)(*env)->NewGlobalRef(env, cls);
   if (g_on_frame_size == NULL) {
@@ -638,7 +637,13 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
   if (g_window) ANativeWindow_release(g_window);
   g_layer = NULL;
   g_window = surface ? ANativeWindow_fromSurface(env, surface) : NULL;
+  if (surface && !g_window) {
+    LOGW("display link: ANativeWindow_fromSurface returned NULL");
+  }
   ASurfaceControl* control = g_window ? ASurfaceControl_createFromWindow(g_window, "iDroid panel") : NULL;
+  if (g_window && !control) {
+    LOGW("display link: ASurfaceControl_createFromWindow returned NULL");
+  }
   if (control) {
     g_layer = calloc(1, sizeof *g_layer);
     g_layer->control = control;
@@ -646,6 +651,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
   }
   g_rate_set = 0;  // a new layer has no rate yet
   g_on_screen = 0;
+  g_on_screen_id = 0;
   send_showing();
   if (!g_started) {
     g_started = 1;
@@ -656,7 +662,9 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     pthread_create(&t, &attr, listen_main, NULL);
     pthread_attr_destroy(&attr);
   }
+  jboolean ok = (surface == NULL || g_layer != NULL) ? JNI_TRUE : JNI_FALSE;
   pthread_mutex_unlock(&g_lock);
+  return ok;
 }
 
 // How many pictures a second the host sends at most.
@@ -664,6 +672,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* en
   (void)env;
   (void)cls;
   pthread_mutex_lock(&g_lock);
+  float prev_rate = g_rate;
   g_rate = hz;
   // Only recorded here: the listener applies a changed target before the next frame it
   // reports (g_hint_applied_ns), so the session's calls stay on that one thread.
@@ -674,6 +683,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* en
     ASurfaceTransaction_apply(t);
     ASurfaceTransaction_delete(t);
   }
+  if (g_rate != prev_rate) send_showing();
   pthread_mutex_unlock(&g_lock);
 }
 

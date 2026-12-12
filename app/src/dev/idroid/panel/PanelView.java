@@ -18,6 +18,7 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.Settings;
+import android.util.Log;
 import android.view.Choreographer;
 import android.view.Display;
 import android.view.Gravity;
@@ -52,6 +53,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * keeps moving) the Home Screen is there.
  */
 final class PanelView extends SurfaceView implements SurfaceHolder.Callback, PanelLink.Listener {
+    private static final String TAG = "iDroid";
     /**
      * The rate to ask for with saver off: the guest's own, as it reports it
      * (onRefreshRate). Never raised above it (see saverObserver).
@@ -329,7 +331,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             surfaceReady = true;
             downSince = SystemClock.uptimeMillis();  // nobody saw how long it has been down
         }
-        DisplayLink.surface(this, holder.getSurface());
+        if (DisplayLink.LOADED && !DisplayLink.surface(this, holder.getSurface())) {
+            Log.w(TAG, "display link: failed to attach native surface; using software panel link");
+        }
         placeLayer();
         applyRateNow();
         draw();
