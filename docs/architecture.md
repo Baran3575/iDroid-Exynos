@@ -207,6 +207,14 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
 
 ## Guest networking
 
+Darwin interface ioctls, routing sysctls and IOKit expose an Ethernet interface `en0`
+at the same index (4) as NECP. `kernel/bsd_if.cpp` selects the source address with a
+UDP connect which sends no traffic. The panel writes the default network's IPv4
+addresses, masks, gateways and default route presence to `network-v4` beside the root.
+If the active source is absent (for example on a stacked 464XLAT link), the kernel
+queries Linux for that address and its route. A directly connected default route
+identifies the link itself and has no IPv4 gateway.
+
 Guest networking (`kernel/bsd_net.cpp`, `guest/dns/idroid-dns.c`) uses Android sockets and
 the app's network access:
 

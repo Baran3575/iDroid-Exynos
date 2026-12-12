@@ -44,6 +44,28 @@ Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast
 constexpr uint32_t kInterfaceIndex = 4;
 constexpr int kIpOutIf = 0x25e0;
 
+// A connected datagram socket addressed to itself carries PF_ROUTE acknowledgements.
+// Linux allocates its unique local address (autobind). Its queue and address therefore
+// follow the socket through dup and fork without another descriptor to close or inherit.
+std::atomic<bool> g_has_routes{false};
+
+Sys open_route_socket(int type) {
+  if (type != SOCK_RAW) return Sys::fail(d::err(EPROTOTYPE));
+  int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+  if (fd < 0) return host(fd);
+  sockaddr_un name{};
+  name.sun_family = AF_UNIX;
+  sockaddr* addr = reinterpret_cast<sockaddr*>(&name);
+  socklen_t len = sizeof name;
+  if (bind(fd, addr, offsetof(sockaddr_un, sun_path)) || getsockname(fd, addr, &len) || connect(fd, addr, len)) {
+    int e = errno;
+    close(fd);
+    return Sys::fail(d::err(e));
+  }
+  g_has_routes = true;
+  return Sys::ok(fd);
+}
+
 // Tracks inert PF_SYSTEM control socketpairs so blocking sends cannot hang if their
 // unread peer buffer fills.
 constexpr int kInertBits = 1024;
@@ -382,6 +404,7 @@ Sys open_socket(int domain, int type, int protocol) {
     if (fd >= 0) set_inert_ctl(fd, false);
     return host(fd);
   }
+  if (domain == 17) return open_route_socket(type);  // Darwin PF_ROUTE
   // PF_SYSTEM: configd needs an event socket even when no events arrive.
   if (domain == 32 && protocol == 1) {
     int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -794,6 +817,19 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
   }
 }
 }  // namespace
+
+bool net_loopback(const sockaddr_storage& addr) { return loopback(addr); }
+
+bool net_route_fd(int fd) {
+  if (!g_has_routes) return false;
+  sockaddr_un local{}, peer{};
+  socklen_t len = sizeof local, n = sizeof peer;
+  return getsockname(fd, reinterpret_cast<sockaddr*>(&local), &len) == 0 &&
+         local.sun_family == AF_UNIX && len > offsetof(sockaddr_un, sun_path) + 1 &&
+         len <= sizeof local && !local.sun_path[0] &&
+         getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &n) == 0 && n == len &&
+         !memcmp(&local, &peer, len);
+}
 
 void net_fd_closed(int fd) { set_inert_ctl(fd, false); }
 

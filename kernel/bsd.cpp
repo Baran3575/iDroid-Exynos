@@ -54,6 +54,9 @@ Sys proc_info(Ctx& c, const uint64_t* a);
 Sys proc_info_extended_id(Ctx& c, const uint64_t* a);
 bool net_call(int n, const uint64_t* a, Sys* out);
 void net_fd_closed(int fd);
+bool net_route_fd(int fd);
+Sys net_route_write(int fd, uint64_t buf, size_t len);
+bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
 bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
@@ -1120,6 +1123,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_write: case B_write_nocancel: {
       if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
+      if (net_route_fd(static_cast<int>(a[0]))) return net_route_write(static_cast<int>(a[0]), a[1], a[2]);
       if (log_on(Log::kTrap) && a[2] < 1024) {
         char t[200];
         size_t m = a[2] < sizeof t - 1 ? a[2] : sizeof t - 1;
@@ -1390,6 +1394,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (hpgrp <= 0) return Sys::fail(d::EPERM_);
         return host(ioctl(fd, 0x5410u, &hpgrp));
       }
+      Sys net_res;
+      if (net_ioctl(fd, req, a[2], &net_res)) return net_res;
       switch (req) {
         case 0x800c6502u:  // SIOCSKEVFILT: the kernel event socket's filter
           return Sys::ok();
