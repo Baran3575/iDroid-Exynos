@@ -91,7 +91,7 @@ jobs:
           echo "METAL2VULKAN_SPIRV_VAL=$SPIRV_BIN/spirv-val" >> "$GITHUB_ENV"
 
           NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
-          [ -d "$NDK" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" >/dev/null
+          [ -d "$NDK" ] || (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" >/dev/null
           test -d "$NDK"
           echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
       - name: The series apply and read as saved
