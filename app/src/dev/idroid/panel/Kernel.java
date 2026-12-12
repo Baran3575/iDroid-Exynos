@@ -49,6 +49,7 @@ final class Kernel {
     static synchronized State boot(Context c) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
+        ExitReport.finish();
         NetworkLink.start(c, home(c));
         panelPort = savedPort(c);  // of a system an earlier app process booted
         if (panelAnswers()) return State.RUNNING;
@@ -82,8 +83,7 @@ final class Kernel {
                 display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390),
                         prefs.getInt(PhoneDisplay.SCALE, 3)).effective(extra);
             } catch (IllegalArgumentException e) {
-                Log.e(TAG, "Invalid phone display option", e);
-                return State.FAILED;
+                return launchFailed(c, boot, "Invalid phone display option", e);
             }
             if (display != null && !extra.contains("--phone-display")) {
                 cmd.add("--phone-display");
@@ -129,15 +129,21 @@ final class Kernel {
                 boot.child = process;
                 boot.gpu = requestsGpu;
             }
+            ExitReport.watch(c, process);
             panelPort = port;
             savePort(c, port);
             Log.i(TAG, "booted: " + ikernel);
             return State.RUNNING;
         } catch (IOException e) {
-            synchronized (boot) { boot.failed = true; }
-            Log.e(TAG, "cannot start ikernel", e);
-            return State.FAILED;
+            return launchFailed(c, boot, "cannot start ikernel", e);
         }
+    }
+
+    private static State launchFailed(Context c, BootStats boot, String reason, Exception e) {
+        synchronized (boot) { boot.failed = true; }
+        ExitReport.save(c, 0, 0, 0);
+        Log.e(TAG, reason, e);
+        return State.FAILED;
     }
 
     /**
@@ -236,6 +242,7 @@ final class Kernel {
      */
     static synchronized void switchTo(Context c, Device d) {
         if (process == null) panelPort = savedPort(c);
+        ExitReport.finish();
         killAll();
         stats = null;
         process = null;
@@ -256,6 +263,7 @@ final class Kernel {
 
     /** Powers the phone off: ends every guest process. */
     static synchronized void shutdown() {
+        ExitReport.finish();
         TorchLink.turnOff();
         killAll();
         stats = null;
