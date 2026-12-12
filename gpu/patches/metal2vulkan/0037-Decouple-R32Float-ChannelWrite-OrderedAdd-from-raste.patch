@@ -122,10 +122,10 @@ index dc4dadb06cbfa98613966288239841559d8b0343..3c8b5306b8aabbca4f682759dc23d460
          requirements
              .features
 diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
-index c74b98d6a0b5485685bd95799cbdb93ed2dce00d..ea1ec01c6ebd916a42142f4e69481b967249b7e0 100644
+index 55430af7ba764d3d724c1e79d89e94b7448b5e5b..9475208c907f2d48ab207c37eef9c8c94ab01996 100644
 --- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
 +++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
-@@ -1350,18 +1350,40 @@ fn uncovered_two_plane_and_bgr10_blends_require_own_inputs() {
+@@ -1398,18 +1398,40 @@ fn uncovered_two_plane_and_bgr10_blends_require_own_inputs() {
  #[test]
  fn ordered_r32_add_reads_the_input_only_without_native_blend() {
      use crate::device::{Device, VkExtension, VkFeature};
@@ -174,7 +174,7 @@ index c74b98d6a0b5485685bd95799cbdb93ed2dce00d..ea1ec01c6ebd916a42142f4e69481b96
          }
          let flags = &mut desc
              .formats
-@@ -1375,37 +1397,64 @@ fn ordered_r32_add_reads_the_input_only_without_native_blend() {
+@@ -1423,37 +1445,64 @@ fn ordered_r32_add_reads_the_input_only_without_native_blend() {
          } else {
              flags.as_raw() & !bit
          });
