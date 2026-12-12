@@ -146,6 +146,26 @@ final class Installer {
         else wake(new File(inbox, ".wake"));
     }
 
+    static void installClip(Context context) {
+        Context c = context.getApplicationContext();
+        worker.execute(() -> {
+            File inbox = new InstallJobs(Device.PHONE.home(c)).inbox;
+            // Use the IPA worker's staging names so recovery can reclaim interrupted copies.
+            // No job record: Clip is bundled with the app and keeps the guest's error alerts.
+            File entry = new File(inbox, InstallJobs.newId());
+            File stage = new File(entry + ".part");
+            try {
+                if (GuestFiles.copy(c, "assets/clip/", stage) < 2 || !stage.renameTo(entry))
+                    throw new IOException("Could not stage Clip");
+                wake(new File(inbox, ".wake"));
+                toast(c, c.getString(R.string.clip_pending));
+            } catch (IOException e) {
+                InstallJobs.deletePart(stage);
+                toast(c, c.getString(R.string.clip_failed));
+            }
+        });
+    }
+
     /** Payload/ of the IPA into `to`. 0: done; -1: not a ZIP archive; 1: no Payload/ in it. */
     private static int unpack(Context c, Uri uri, File to, InstallJobs store, InstallJobs.Job job) throws IOException {
         try (InputStream raw = c.getContentResolver().openInputStream(uri)) {
