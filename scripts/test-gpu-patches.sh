@@ -145,6 +145,7 @@ run_tests() {
             --skip rt_platform::surface::tests::rt_s_refusals_of_one_class_are_one_kind \
             --skip rt_platform::tests::a_trace_run_writes_events \
             --skip rt_platform::window_times::tests::the_trip_line_s_times_are_counted_apart_from_the_summary_s \
+            --test-threads=1 \
             --quiet); then
         failed=1
     fi
