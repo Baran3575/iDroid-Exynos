@@ -4,13 +4,13 @@ From: "google-labs-stitch[bot]"
 Date: Fri, 11 Dec 2026 19:57:06 +0000
 Subject: [PATCH] Relax non-essential runtime floor gates for Exynos 2400
 
-Demote 4 non-essential features from REQUIRED to optional feature tables
+Demote 3 non-essential features from REQUIRED to optional feature tables
 in floor.rs where affected pipelines either have a compatible path or
-are refused explicitly by the translator (shaderOutputViewportIndex and
-nullDescriptor are already optional in upstream):
+are refused explicitly by the translator (shaderOutputViewportIndex,
+nullDescriptor, logicOp, and dualSrcBlend are already optional in
+upstream):
 
 - tessellationShader (TESSELLATION)
-- dualSrcBlend (DUAL_SRC_BLEND)
 - shaderOutputLayer (OUTPUT_LAYER)
 - subgroupSizeControl (SUBGROUP_SIZE_CONTROL)
 
@@ -24,16 +24,16 @@ opened_chains.txt, floor unit tests, and bump ARTIFACT_FORMAT_VERSION
 Upstream-Status: Pending
 Signed-off-by: google-labs-stitch[bot] <315546542+google-labs-stitch[bot]@users.noreply.github.com>
 ---
- crates/metal2vulkan-runtime/README.md         |  39 ++++++-
- crates/metal2vulkan-runtime/src/floor.rs      |  48 +++++---
- .../metal2vulkan-runtime/src/tests/floor.rs   | 109 ++++++++++++------
- .../profiles/runtime-floor.json               |   6 +-
- .../platform/enables/opened_chains.txt        |   4 +-
- crates/metal2vulkan/src/cache/mod.rs          |   4 +-
- 6 files changed, 147 insertions(+), 63 deletions(-)
+ crates/metal2vulkan-runtime/README.md         | 29 +++++-
+ crates/metal2vulkan-runtime/src/floor.rs      | 36 ++++---
+ .../metal2vulkan-runtime/src/tests/floor.rs   | 96 +++++++++++++------
+ .../profiles/runtime-floor.json               |  5 +-
+ .../platform/enables/opened_chains.txt        |  4 +-
+ crates/metal2vulkan/src/cache/mod.rs          |  4 +-
+ 6 files changed, 124 insertions(+), 50 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 1960bd96d7e6f53d9fe49dcf49e83ba257dc1339..bf57139e6d0033a52e5a7815eb0d51263f981367 100644
+index 8472159a8bfdb64917d94d4d2600021ce12dcd08..3da8bac36bfba103eecb96578006e4dc1afa2e33 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
 @@ -7217,7 +7217,6 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
@@ -44,18 +44,16 @@ index 1960bd96d7e6f53d9fe49dcf49e83ba257dc1339..bf57139e6d0033a52e5a7815eb0d5126
  | `computeFullSubgroups` | `VkPhysicalDeviceVulkan13Features` | a kernel's subgroups required full, so each SIMD group is one subgroup |
  | `robustImageAccess` | `VkPhysicalDeviceVulkan13Features` | an image write or atomic out of range dropped and a read out of range zero, with no guard in the shader |
  | `independentBlend` | `VkPhysicalDeviceFeatures` | each color attachment of a render pipeline blended by its own state, as Metal's are |
-@@ -7229,10 +7228,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+@@ -7228,8 +7227,6 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
  | `depthBiasClamp` | `VkPhysicalDeviceFeatures` | a depth bias's clamp (`set_depth_bias`), the device's own; Vulkan 1.4 and Roadmap 2022 require it |
  | `drawIndirectFirstInstance` | `VkPhysicalDeviceFeatures` | an indirect draw's base instance, which the GPU reads from Metal's arguments; Vulkan 1.4 requires it |
  | `depthClamp` | `VkPhysicalDeviceFeatures` | the depth clip mode `Clamp` (`set_depth_clip_mode`), a pipeline's depth clamp, the device's own; Vulkan 1.4 and Roadmap 2022 require it |
 -| `tessellationShader` | `VkPhysicalDeviceFeatures` | a post-tessellation vertex function's patches, drawn through the device's tessellator |
 -| `shaderOutputLayer` | `VkPhysicalDeviceVulkan12Features` | a vertex function's `[[render_target_array_index]]`, stored to `Layer` in every pass; every venue's driver reports it (RADV on the 780M, the RX 550 and the RX 7900 XTX, NVIDIA's on the RTX 3090 and RTX 2080, lavapipe, KosmicKrisp on the M3 Max, and the UHD 630's Windows driver, a Vulkan 1.3 device) |
  | `largePoints` | `VkPhysicalDeviceFeatures` | a draw of points at the `[[point_size]]` its vertex function writes, up to the device's `pointSizeRange`; without it a device draws only points of size 1.0; Vulkan 1.4 and Roadmap 2022 require it |
--| `dualSrcBlend` | `VkPhysicalDeviceFeatures` | a fragment function's second output for colour attachment 0 (`[[color(0), index(1)]]`) as the blend's second source (`Source1Color`, `Source1Alpha` and their complements) |
  | `sampleRateShading` | `VkPhysicalDeviceFeatures` | a fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, run once per covered sample as Metal runs it; Vulkan 1.4 requires it |
  | `occlusionQueryPrecise` | `VkPhysicalDeviceFeatures` | a `Boolean` or `Counting` visibility result (`set_visibility_result_mode`), a precise occlusion query's count; Roadmap 2022 requires it, and every venue's device profile reports it |
- | `multiview` | `VkPhysicalDeviceVulkan11Features` | Vulkan 1.1 requires it; the translator's multiview forms |
-@@ -7324,6 +7320,41 @@ state; elsewhere it refuses the state at creation, an `Error::Translation` namin
+@@ -7322,6 +7319,32 @@ state; elsewhere it refuses the state at creation, an `Error::Translation` namin
  |---|---|---|
  | `alphaToOne` | `VkPhysicalDeviceFeatures` | a render pipeline's `alphaToOneEnabled`, each sample's alpha 1 after the coverage is taken |
  
@@ -67,15 +65,6 @@ index 1960bd96d7e6f53d9fe49dcf49e83ba257dc1339..bf57139e6d0033a52e5a7815eb0d5126
 +| Tessellation feature | Structure | Used for |
 +|---|---|---|
 +| `tessellationShader` | `VkPhysicalDeviceFeatures` | a post-tessellation vertex function's patches, drawn through the device's tessellator |
-+
-+### Dual-source blending
-+
-+Enabled where the device reports it; without it, dual-source blend render pipelines are refused by
-+the translator.
-+
-+| Dual-source-blend feature | Structure | Used for |
-+|---|---|---|
-+| `dualSrcBlend` | `VkPhysicalDeviceFeatures` | a fragment function's second output for colour attachment 0 (`[[color(0), index(1)]]`) as the blend's second source (`Source1Color`, `Source1Alpha` and their complements) |
 +
 +### Output layer
 +
@@ -98,7 +87,7 @@ index 1960bd96d7e6f53d9fe49dcf49e83ba257dc1339..bf57139e6d0033a52e5a7815eb0d5126
  
  A vertex or post-tessellation vertex function's `[[clip_distance]]`, and the render encoder's
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index e580a22221096ae4f5717493d1f17a28e26dbdcb..6d7bf1f2e4a6866221fc0cf5e2f8b4e85d670645 100644
+index d79f34a94f254229b57aba0740be382467e0c277..356923e70d24dca21e4a6e0ed1e66e094316f3ec 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
 @@ -654,10 +654,7 @@ pub(crate) const REQUIRED: &[Feature] = &[
@@ -113,7 +102,7 @@ index e580a22221096ae4f5717493d1f17a28e26dbdcb..6d7bf1f2e4a6866221fc0cf5e2f8b4e8
      feature!(vulkan13.compute_full_subgroups => ComputeFullSubgroups),
      // An image access out of range: a write or an atomic is dropped and a read answers zero, as
      // Metal's, with no guard in the shader. Vulkan 1.3's.
-@@ -694,23 +691,11 @@ pub(crate) const REQUIRED: &[Feature] = &[
+@@ -689,14 +686,6 @@ pub(crate) const REQUIRED: &[Feature] = &[
      // The depth clip mode `Clamp` (`setDepthClipMode:`), a pipeline's depth clamp, the device's
      // own. Vulkan 1.4 and Roadmap 2022 require it of every device.
      feature!(core.depth_clamp => DepthClamp),
@@ -128,16 +117,7 @@ index e580a22221096ae4f5717493d1f17a28e26dbdcb..6d7bf1f2e4a6866221fc0cf5e2f8b4e8
      // A vertex function's `[[viewport_array_index]]` needs `shaderOutputViewportIndex`: VIEWPORT_INDEX.
      // A point drawn at the size its vertex function writes, up to the device's `pointSizeRange`:
      // without it a device draws only points of size 1.0. Vulkan 1.4 and Roadmap 2022 require it
-     // of every device.
-     feature!(core.large_points),
--    // A fragment function's second output for a colour attachment (`[[color(0), index(1)]]`)
--    // blends with its first, as Metal's dual-source blending does. A device without it is below
--    // the floor.
--    feature!(core.dual_src_blend => DualSrcBlend),
-     // A fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, runs once
-     // per covered sample, as Metal runs it. Vulkan 1.4 and Roadmap 2022 require it of every device.
-     feature!(core.sample_rate_shading => SampleRateShading),
-@@ -856,6 +841,29 @@ pub(crate) const SMALL_WORKGROUP: u32 = 512;
+@@ -861,6 +850,23 @@ pub(crate) const SMALL_WORKGROUP: u32 = 512;
  /// Vulkan name: enabled where the device reports it, as ever.
  pub(crate) const SMALL_WITHOUT: &str = "shaderOutputLayer";
  
@@ -146,12 +126,6 @@ index e580a22221096ae4f5717493d1f17a28e26dbdcb..6d7bf1f2e4a6866221fc0cf5e2f8b4e8
 +/// refuses tessellation pipelines (`Feature::Tessellation`).
 +pub(crate) const TESSELLATION: &[Feature] =
 +    &[feature!(core.tessellation_shader => TessellationShader)];
-+
-+/// The feature device creation enables where the device reports it, for a fragment function's
-+/// second output for colour attachment 0 (`[[color(0), index(1)]]`) blending with its first; on a
-+/// device without it the translator refuses dual-source blend pipelines (`Feature::DualSourceBlend`).
-+pub(crate) const DUAL_SRC_BLEND: &[Feature] =
-+    &[feature!(core.dual_src_blend => DualSrcBlend)];
 +
 +/// The feature device creation enables where the device reports it, for a vertex function's
 +/// `[[render_target_array_index]]` stored to `Layer`; on a device without it the translator refuses
@@ -167,33 +141,31 @@ index e580a22221096ae4f5717493d1f17a28e26dbdcb..6d7bf1f2e4a6866221fc0cf5e2f8b4e8
  /// The feature device creation enables where the device reports it, for a vertex or
  /// post-tessellation vertex function's `[[clip_distance]]` and the render encoder's depth-range
  /// folding twin; the translator refuses clip distances on a device without it and the encoder
-@@ -1020,6 +1028,10 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
+@@ -1027,6 +1033,9 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
      MIN_LOD_CLAMPS,
      FILL_MODES,
      ALPHA_TO_ONE,
 +    TESSELLATION,
-+    DUAL_SRC_BLEND,
 +    OUTPUT_LAYER,
 +    SUBGROUP_SIZE_CONTROL,
      CLIP_DISTANCES,
      TESS_POINT_SIZES,
      MULTI_VIEWPORTS,
-@@ -1689,6 +1701,10 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+@@ -1698,6 +1707,9 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
          .chain(MIN_LOD_CLAMPS)
          .chain(FILL_MODES)
          .chain(ALPHA_TO_ONE)
 +        .chain(TESSELLATION)
-+        .chain(DUAL_SRC_BLEND)
 +        .chain(OUTPUT_LAYER)
 +        .chain(SUBGROUP_SIZE_CONTROL)
          .chain(CLIP_DISTANCES)
          .chain(TESS_POINT_SIZES)
          .chain(MULTI_VIEWPORTS)
 diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
-index 8433dbea818ce6c6538471887a989826af7b5b7f..053786ae9601b6d3045a7b6dea60f8bb1a9cfa69 100644
+index aab6ed217cf7575c9df46de3878c698432b8cd0d..b2ec3c363ef9e229fe07cb3f2fec473373c7ec9b 100644
 --- a/crates/metal2vulkan-runtime/src/tests/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
-@@ -91,7 +91,6 @@ pub(super) fn at_the_floor() -> Queried {
+@@ -92,7 +92,6 @@ pub(super) fn at_the_floor() -> Queried {
      features.core.draw_indirect_first_instance = vk::TRUE;
      features.core.depth_clamp = vk::TRUE;
      features.core.large_points = vk::TRUE;
@@ -201,7 +173,7 @@ index 8433dbea818ce6c6538471887a989826af7b5b7f..053786ae9601b6d3045a7b6dea60f8bb
      features.core.shader_int16 = vk::TRUE;
      features.vulkan12.shader_int8 = vk::TRUE;
      features.vulkan11.storage_buffer16_bit_access = vk::TRUE;
-@@ -100,13 +99,10 @@ pub(super) fn at_the_floor() -> Queried {
+@@ -101,12 +100,10 @@ pub(super) fn at_the_floor() -> Queried {
      features.vulkan12.uniform_buffer_standard_layout = vk::TRUE;
      features.vulkan12.vulkan_memory_model = vk::TRUE;
      features.vulkan12.vulkan_memory_model_device_scope = vk::TRUE;
@@ -211,33 +183,29 @@ index 8433dbea818ce6c6538471887a989826af7b5b7f..053786ae9601b6d3045a7b6dea60f8bb
      features.core.independent_blend = vk::TRUE;
      features.core.fragment_stores_and_atomics = vk::TRUE;
 -    features.core.tessellation_shader = vk::TRUE;
--    features.core.dual_src_blend = vk::TRUE;
+     features.core.dual_src_blend = vk::TRUE;
      features.core.sample_rate_shading = vk::TRUE;
      features.core.occlusion_query_precise = vk::TRUE;
-     features.vulkan11.multiview = vk::TRUE;
-@@ -379,8 +375,8 @@ fn the_translator_sees_only_what_device_creation_enables() {
+@@ -380,7 +377,7 @@ fn the_translator_sees_only_what_device_creation_enables() {
      assert!(enables
          .features
          .contains(&VkFeature::FragmentStoresAndAtomics));
 -    assert!(enables.features.contains(&VkFeature::TessellationShader));
--    assert!(enables.features.contains(&VkFeature::DualSrcBlend));
 +    assert!(!enables.features.contains(&VkFeature::TessellationShader));
-+    assert!(!enables.features.contains(&VkFeature::DualSrcBlend));
+     assert!(enables.features.contains(&VkFeature::DualSrcBlend));
      assert!(!enables
          .features
-         .contains(&VkFeature::VertexPipelineStoresAndAtomics));
-@@ -446,6 +442,10 @@ fn a_device_at_the_floor_is_above_it() {
+@@ -447,6 +444,9 @@ fn a_device_at_the_floor_is_above_it() {
          .chain(MIN_LOD_CLAMPS)
          .chain(FILL_MODES)
          .chain(ALPHA_TO_ONE)
 +        .chain(crate::floor::TESSELLATION)
-+        .chain(crate::floor::DUAL_SRC_BLEND)
 +        .chain(crate::floor::OUTPUT_LAYER)
 +        .chain(crate::floor::SUBGROUP_SIZE_CONTROL)
          .chain(CLIP_DISTANCES)
          .chain(TESS_POINT_SIZES)
          .chain(MULTI_VIEWPORTS)
-@@ -459,12 +459,12 @@ fn a_device_at_the_floor_is_above_it() {
+@@ -460,11 +460,11 @@ fn a_device_at_the_floor_is_above_it() {
      }
      assert_eq!(enabled.core.geometry_shader, vk::FALSE);
      assert_eq!(enabled.vulkan11.storage_input_output16, vk::FALSE);
@@ -247,13 +215,11 @@ index 8433dbea818ce6c6538471887a989826af7b5b7f..053786ae9601b6d3045a7b6dea60f8bb
      assert_eq!(enabled.core.independent_blend, vk::TRUE);
      assert_eq!(enabled.core.fragment_stores_and_atomics, vk::TRUE);
 -    assert_eq!(enabled.core.tessellation_shader, vk::TRUE);
--    assert_eq!(enabled.core.dual_src_blend, vk::TRUE);
 +    assert_eq!(enabled.core.tessellation_shader, vk::FALSE);
-+    assert_eq!(enabled.core.dual_src_blend, vk::FALSE);
+     assert_eq!(enabled.core.dual_src_blend, vk::TRUE);
      assert_eq!(enabled.core.occlusion_query_precise, vk::TRUE);
      assert_eq!(enabled.vulkan11.multiview, vk::TRUE);
-     assert_eq!(enabled.vulkan11.shader_draw_parameters, vk::TRUE);
-@@ -495,12 +495,8 @@ fn the_small_floor_takes_a_device_without_the_layer_output_and_with_workgroups_o
+@@ -496,12 +496,8 @@ fn the_small_floor_takes_a_device_without_the_layer_output_and_with_workgroups_o
      let device = under_the_floor_as_a_g78();
      let below = crate::floor::decide_under(&device, false).expect_err("under the floor");
      let named: Vec<String> = below.missing.iter().map(|m| format!("{m:?}")).collect();
@@ -268,7 +234,7 @@ index 8433dbea818ce6c6538471887a989826af7b5b7f..053786ae9601b6d3045a7b6dea60f8bb
      let capabilities =
          crate::floor::decide_under(&device, true).unwrap_or_else(|below| panic!("{below}"));
      // Left off, not asked of the device: the translator refuses what would write `Layer`.
-@@ -512,8 +508,10 @@ fn the_small_floor_takes_a_device_without_the_layer_output_and_with_workgroups_o
+@@ -513,8 +509,10 @@ fn the_small_floor_takes_a_device_without_the_layer_output_and_with_workgroups_o
  
  #[test]
  fn the_small_floor_enables_the_layer_output_where_reported_and_is_the_floor_otherwise() {
@@ -281,7 +247,7 @@ index 8433dbea818ce6c6538471887a989826af7b5b7f..053786ae9601b6d3045a7b6dea60f8bb
      assert_eq!(capabilities.features.vulkan12.shader_output_layer, vk::TRUE);
      // Workgroups under 512 are under it too, and so is everything else the floor asks for.
      let mut device = under_the_floor_as_a_g78();
-@@ -524,6 +522,49 @@ fn the_small_floor_enables_the_layer_output_where_reported_and_is_the_floor_othe
+@@ -525,6 +523,50 @@ fn the_small_floor_enables_the_layer_output_where_reported_and_is_the_floor_othe
      assert!(crate::floor::decide_under(&device, true).is_err());
  }
  
@@ -291,7 +257,8 @@ index 8433dbea818ce6c6538471887a989826af7b5b7f..053786ae9601b6d3045a7b6dea60f8bb
 +    use metal2vulkan::device::{VkExtension, VkFeature};
 +    // A minimal floor device lacking all optional Exynos features passes floor::decide() cleanly,
 +    // while retaining VK_EXT_line_rasterization::bresenhamLines in the required floor.
-+    let device = at_the_floor();
++    let mut device = at_the_floor();
++    device.features.core.dual_src_blend = vk::FALSE;
 +    let cap = decide(&device).unwrap_or_else(|below| panic!("{below}"));
 +    let enables = shader_enables(&cap);
 +    for absent in [
@@ -331,16 +298,16 @@ index 8433dbea818ce6c6538471887a989826af7b5b7f..053786ae9601b6d3045a7b6dea60f8bb
  #[test]
  fn each_missing_feature_is_named() {
      const V11: &str = "VkPhysicalDeviceVulkan11Features";
-@@ -531,7 +572,7 @@ fn each_missing_feature_is_named() {
+@@ -532,7 +574,7 @@ fn each_missing_feature_is_named() {
      const V13: &str = "VkPhysicalDeviceVulkan13Features";
      const CORE: &str = "VkPhysicalDeviceFeatures";
      type Clear = fn(&mut Features);
--    let cases: [(Clear, Missing); 60] = [
-+    let cases: [(Clear, Missing); 56] = [
+-    let cases: [(Clear, Missing); 58] = [
++    let cases: [(Clear, Missing); 55] = [
          (
              |f| f.vulkan12.buffer_device_address = vk::FALSE,
              feature(V12, "bufferDeviceAddress"),
-@@ -668,10 +709,6 @@ fn each_missing_feature_is_named() {
+@@ -669,10 +711,6 @@ fn each_missing_feature_is_named() {
              |f| f.vulkan12.host_query_reset = vk::FALSE,
              feature(V12, "hostQueryReset"),
          ),
@@ -351,7 +318,7 @@ index 8433dbea818ce6c6538471887a989826af7b5b7f..053786ae9601b6d3045a7b6dea60f8bb
          (
              |f| f.vulkan13.compute_full_subgroups = vk::FALSE,
              feature(V13, "computeFullSubgroups"),
-@@ -688,14 +725,6 @@ fn each_missing_feature_is_named() {
+@@ -689,10 +727,6 @@ fn each_missing_feature_is_named() {
              |f| f.core.fragment_stores_and_atomics = vk::FALSE,
              feature(CORE, "fragmentStoresAndAtomics"),
          ),
@@ -359,14 +326,10 @@ index 8433dbea818ce6c6538471887a989826af7b5b7f..053786ae9601b6d3045a7b6dea60f8bb
 -            |f| f.core.tessellation_shader = vk::FALSE,
 -            feature(CORE, "tessellationShader"),
 -        ),
--        (
--            |f| f.core.dual_src_blend = vk::FALSE,
--            feature(CORE, "dualSrcBlend"),
--        ),
          (
              |f| f.core.sample_rate_shading = vk::FALSE,
              feature(CORE, "sampleRateShading"),
-@@ -781,10 +810,6 @@ fn each_missing_feature_is_named() {
+@@ -777,10 +811,6 @@ fn each_missing_feature_is_named() {
              |f| f.core.depth_clamp = vk::FALSE,
              feature(CORE, "depthClamp"),
          ),
@@ -377,17 +340,13 @@ index 8433dbea818ce6c6538471887a989826af7b5b7f..053786ae9601b6d3045a7b6dea60f8bb
          (
              |f| f.core.large_points = vk::FALSE,
              feature(CORE, "largePoints"),
-@@ -2275,6 +2300,22 @@ fn the_readme_states_the_floor() {
+@@ -2294,6 +2324,18 @@ fn the_readme_states_the_floor() {
              ["Alpha-to-one feature", "Structure", "Used for"],
              ALPHA_TO_ONE,
          ),
 +        (
 +            ["Tessellation feature", "Structure", "Used for"],
 +            crate::floor::TESSELLATION,
-+        ),
-+        (
-+            ["Dual-source-blend feature", "Structure", "Used for"],
-+            crate::floor::DUAL_SRC_BLEND,
 +        ),
 +        (
 +            ["Output-layer feature", "Structure", "Used for"],
@@ -401,20 +360,18 @@ index 8433dbea818ce6c6538471887a989826af7b5b7f..053786ae9601b6d3045a7b6dea60f8bb
              ["Clip-distance feature", "Structure", "Used for"],
              CLIP_DISTANCES,
 diff --git a/crates/metal2vulkan-validation/profiles/runtime-floor.json b/crates/metal2vulkan-validation/profiles/runtime-floor.json
-index f1a0a9023f7ea2eeb5d840bb0d535ebce0304f29..ac319864c01c12da8143dd15df036ae16a19a581 100644
+index 4cd7246fdadc2863b68b43255e7e96f81ef8e4ac..47e9c90f8af83a18f323dca5647e056e81613fb5 100644
 --- a/crates/metal2vulkan-validation/profiles/runtime-floor.json
 +++ b/crates/metal2vulkan-validation/profiles/runtime-floor.json
-@@ -1139,9 +1139,7 @@
+@@ -1137,7 +1137,6 @@
            "depthBiasClamp": true,
            "drawIndirectFirstInstance": true,
            "depthClamp": true,
 -          "tessellationShader": true,
            "largePoints": true,
--          "dualSrcBlend": true,
            "sampleRateShading": true,
            "occlusionQueryPrecise": true
-         },
-@@ -1174,11 +1172,9 @@
+@@ -1171,11 +1170,9 @@
            "vulkanMemoryModelDeviceScope": true,
            "shaderSubgroupExtendedTypes": true,
            "timelineSemaphore": true,
@@ -428,17 +385,17 @@ index f1a0a9023f7ea2eeb5d840bb0d535ebce0304f29..ac319864c01c12da8143dd15df036ae1
            "robustImageAccess": true,
            "shaderDemoteToHelperInvocation": true,
 diff --git a/crates/metal2vulkan-validation/src/candidate/platform/enables/opened_chains.txt b/crates/metal2vulkan-validation/src/candidate/platform/enables/opened_chains.txt
-index dc8bb36a1a6999ac8889aeb850f93b889cd0aaaa..47fe9ce0f94f7ae555f7c900cd1ffe973df3a827 100644
+index e21dde506fb259c22c520ec59d50391e34663d92..a05ab6e3169cf85f1789e4d4b9ce673e0c666175 100644
 --- a/crates/metal2vulkan-validation/src/candidate/platform/enables/opened_chains.txt
 +++ b/crates/metal2vulkan-validation/src/candidate/platform/enables/opened_chains.txt
 @@ -26,7 +26,7 @@ nvidia-rtx50-linux device 3e60daa1ade446f3c04750a0930210e119a4a0985ceb037d97d129
  nvidia-rtx50-linux restricted a367f5d78d692ee7066e5f78f0879e5d092c6fc67b9503c20c444e55331d67e0 members=83 extensions=12
  nvidia-rtx5080-laptop device 3e60daa1ade446f3c04750a0930210e119a4a0985ceb037d97d129d229c13a5a members=85 extensions=24
  nvidia-rtx5080-laptop restricted a367f5d78d692ee7066e5f78f0879e5d092c6fc67b9503c20c444e55331d67e0 members=83 extensions=12
--runtime-floor device 1048e0b46d2961812dd6934c2a1cc45dd88d238065b82a88011134d4b331f55a members=47 extensions=1
--runtime-floor restricted d254991aebe634725830d7c04a120df53f6331833134af50b76561887c20580f members=55 extensions=1
-+runtime-floor device 30b387e59d9d38dd17d8997498ca70188dfda8f45af18acf89eb08fe54130830 members=44 extensions=1
-+runtime-floor restricted 494541fbdf87131bf03ab279b73b9dcdb2d1b3e5bd7bf9d11392bff8909f13f7 members=52 extensions=1
+-runtime-floor device 93d31afb0e6129a01300717cf2165d2b33221233c113c37db20c5c339ca0cc58 members=45 extensions=1
+-runtime-floor restricted f6b925e4fa8dcc91227531a2957b62c5d8754e7cee7244724c4e4c15972495a2 members=53 extensions=1
++runtime-floor device f51c12af460c2e8581297038640cd2e1325278549303e7bb84ed5f5b74ef9440 members=43 extensions=1
++runtime-floor restricted b12c4a12c9cbccd34245624a292c96db5875349292a043230b943a2425299709 members=51 extensions=1
  samsung-xclipse-940 device 440199abcd080d8e3ba6033245b6145ccb64ae90f83aaae090a6252057a11b5d members=71 extensions=14
  samsung-xclipse-940 restricted 79bca6140f75203c6d91e3bf3396591c7c417493782229819120ff4359ca0cd2 members=71 extensions=7
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
