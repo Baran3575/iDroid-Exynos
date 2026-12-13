@@ -954,11 +954,13 @@ class Host {
           if (h.type == RGFX_MSG_PAD || h.size < sizeof h) continue;
           memcpy(&h, bytes.data(), sizeof h);
           if (h.type == kPresentCopied) {
-            std::lock_guard<std::mutex> hold(present_lock_);
-            auto pending = copies_.find(h.seqno);
-            if (pending != copies_.end()) {
-              pending->second = CopyState::kDrawn;
-              copied = true;
+            {
+              std::lock_guard<std::mutex> hold(present_lock_);
+              auto pending = copies_.find(h.seqno);
+              if (pending != copies_.end()) {
+                pending->second = CopyState::kDrawn;
+                copied = true;
+              }
             }
             if (pending_replies.size() >= kBatchLimit || copied) flush_control(copied);
             continue;
