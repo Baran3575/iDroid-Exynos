@@ -380,6 +380,12 @@ void test_exynos_2500_2600_and_qos() {
           "workqueue reuse with UTILITY upcall maps to E-core background tier");
     check(cpu_sched_wq_upcall_qos_tier(0x00040000u) == kCpuSchedDefault,
           "workqueue reuse without PRIO_QOS resets to default tier");
+    cpu_set_t default_child_out;
+    int default_restricted = cpu_sched_affinity_for_tier(
+        &exynos, cpu_sched_bsdthread_create_qos_tier(0u), &full, &default_child_out);
+    check(default_restricted == 0 && CPU_COUNT(&default_child_out) == 10 &&
+              CPU_ISSET(4, &default_child_out) && CPU_ISSET(0, &default_child_out),
+          "E-core parent creating default-tier child restores full process base mask");
   }
 }
 

@@ -297,7 +297,9 @@ void park_until_request(Worker* w) {
 
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r) {
   if (!flags) flags = w->req.upcall_flags;
-  return wq_regs(*w, flags, false, r);
+  if (!wq_regs(*w, flags, false, r)) return false;
+  proc::apply_thread_tier(cpu_sched_wq_upcall_qos_tier(flags));
+  return true;
 }
 
 void restart(trap::Ctx& c, const GuestRegs& r) {
