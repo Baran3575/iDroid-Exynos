@@ -976,6 +976,7 @@ class Host {
       take_display_ring();
       bool completed = false;
       std::vector<std::shared_ptr<Client>> woke_clients;
+      const bool trace_posted = g_verbose && g_trace;
       {
         std::lock_guard<std::mutex> hold(lock_);
         for (auto& [id, c] : clients_) {
@@ -983,6 +984,7 @@ class Host {
           for (Queue& q : c->queues) {
             volatile uint8_t* complete = region_ + q.create.complete_offset;
             uint64_t producer = load64(complete + kProducer);
+            if (trace_posted) note_posted(*c, q);
             if (producer == q.last_producer) continue;
             completed |= note_completed(*c, q, complete, producer);
             q.last_producer = producer;
@@ -996,7 +998,7 @@ class Host {
       }
       for (const auto& c : woke_clients) c->wakes_changed.notify_all();
       if (completed) queues_changed_.notify_all();
-      if (g_verbose) note_all_posted();
+      if (g_verbose && !g_trace) note_all_posted();
     }
   }
 
@@ -2336,16 +2338,9 @@ class Host {
     d.new_seen = producer;
   }
 
-  // -v: scan submitted command buffers after completion wakeups have been sent, and off lock_
-  // in the non-trace case so shared-memory parsing does not block Submit/WaitCompletions.
+  // -v (non-trace): scan submitted command buffers after completion wakeups have been sent,
+  // and off lock_ so shared-memory parsing does not block Submit/WaitCompletions.
   void note_all_posted() {
-    if (g_trace) {
-      std::lock_guard<std::mutex> hold(lock_);
-      for (auto& [id, c] : clients_) {
-        for (Queue& q : c->queues) note_posted(*c, q);
-      }
-      return;
-    }
     std::vector<PostedDelta> work;
     {
       std::lock_guard<std::mutex> hold(lock_);
