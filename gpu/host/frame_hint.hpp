@@ -215,10 +215,11 @@ class FrameHint {
   // draws it, the other frame-critical pipeline threads, the host's other threads, then the
   // library's background workers. Within each group keep current members ahead of new
   // arrivals, so a new host thread can replace a library worker without displacing a peer.
-  std::vector<int32_t> preferred() const {
-    std::vector<int32_t> held_window, fresh_window, held_frame, fresh_frame, held_host,
-        fresh_host, held_library, fresh_library;
-    std::vector<int32_t> chosen;
+  void preferred(std::vector<int32_t>& chosen) {
+    for (auto* v : {&scratch_held_window_, &scratch_fresh_window_, &scratch_held_frame_, &scratch_fresh_frame_,
+                    &scratch_held_host_, &scratch_fresh_host_, &scratch_held_library_, &scratch_fresh_library_})
+      v->clear();
+    chosen.clear();
     const int32_t self = seams_.self();
     for (int32_t tid : all_) {
       if (tid == self) {
@@ -229,24 +230,24 @@ class FrameHint {
       std::vector<int32_t>* list = nullptr;
       switch (seams_.thread_kind(tid)) {
         case ThreadKind::kWindow:
-          list = held ? &held_window : &fresh_window;
+          list = held ? &scratch_held_window_ : &scratch_fresh_window_;
           break;
         case ThreadKind::kFrame:
-          list = held ? &held_frame : &fresh_frame;
+          list = held ? &scratch_held_frame_ : &scratch_fresh_frame_;
           break;
         case ThreadKind::kLibrary:
-          list = held ? &held_library : &fresh_library;
+          list = held ? &scratch_held_library_ : &scratch_fresh_library_;
           break;
         case ThreadKind::kHost:
-          list = held ? &held_host : &fresh_host;
+          list = held ? &scratch_held_host_ : &scratch_fresh_host_;
           break;
       }
       list->push_back(tid);
     }
-    for (const auto* list : {&held_window, &fresh_window, &held_frame, &fresh_frame, &held_host,
-                             &fresh_host, &held_library, &fresh_library})
+    for (const auto* list :
+         {&scratch_held_window_, &scratch_fresh_window_, &scratch_held_frame_, &scratch_fresh_frame_,
+          &scratch_held_host_, &scratch_fresh_host_, &scratch_held_library_, &scratch_fresh_library_})
       chosen.insert(chosen.end(), list->begin(), list->end());
-    return chosen;
   }
 
   // A refused setThreads leaves the previous session in place.
@@ -276,19 +277,19 @@ class FrameHint {
     }
 
     size_t n = all_.size();
-    std::vector<int32_t> ranked;
+    scratch_ranked_.clear();
     if (n > kMaxSessionThreads) {
-      ranked = preferred();
+      preferred(scratch_ranked_);
       n = kMaxSessionThreads;
-      if (try_threads(ranked, n)) return;
+      if (try_threads(scratch_ranked_, n)) return;
     } else if (try_threads(all_, n)) return;
     const size_t first = n;  // the largest count actually handed over, for the refusal line
     if (n > 1) {
-      if (ranked.empty()) ranked = preferred();
+      if (scratch_ranked_.empty()) preferred(scratch_ranked_);
       const size_t cap = platform_limit();
       while (n > 1) {
         n = cap && cap < n ? cap : (n + 1) / 2;
-        if (try_threads(ranked, n)) return;
+        if (try_threads(scratch_ranked_, n)) return;
       }
     }
     if (!session_) tids_.clear();
@@ -330,4 +331,6 @@ class FrameHint {
   int64_t target_ns_ = 0;
   int64_t since_ = 0;
   std::vector<int64_t> times_;
+  std::vector<int32_t> scratch_held_window_, scratch_fresh_window_, scratch_held_frame_, scratch_fresh_frame_,
+      scratch_held_host_, scratch_fresh_host_, scratch_held_library_, scratch_fresh_library_, scratch_ranked_;
 };

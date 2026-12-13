@@ -14,8 +14,10 @@
 #include <cstring>
 #include <ctime>
 
+#include "cpu_topology.h"
 #include "darwin.h"
 #include "log.h"
+#include "proc.h"
 #include "signals.h"
 #include "vm.h"
 #include "ipc.h"
@@ -40,6 +42,7 @@ struct Start {
   uint32_t kevent_flags = 0;  // workqueue start: registers are built on the new thread
   Worker* worker = nullptr;
   uint32_t sigmask = 0;       // creator's Darwin signal mask (0 for workqueue threads)
+  uint32_t bsdthread_flags = 0;  // creator's bsdthread_create flags (0 for workqueue/main)
 };
 void park_until_request(Worker* w);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
@@ -48,6 +51,7 @@ void* host_thread_main(void* arg) {
   Start s = *static_cast<Start*>(arg);
   delete static_cast<Start*>(arg);
   ThreadHost* th = thread_prepare();
+  proc::apply_thread_tier(cpu_sched_bsdthread_create_qos_tier(s.bsdthread_flags));
   guest_signals_set_mask(th, s.sigmask);
   th->thread_port = s.port;
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
@@ -385,8 +389,9 @@ void kevent_request(bool manager) {
                                : (0x00040000 | 0x00004000 | 4 | kFlagKevent)});
 }
 
-void spawn(const GuestRegs& r, uint32_t port) {
+void spawn(const GuestRegs& r, uint32_t port, uint32_t bsdthread_flags) {
   auto* s = new Start{r, port};
+  s->bsdthread_flags = bsdthread_flags;
   if (ThreadHost* cur = current_thread()) s->sigmask = cur->guest_sigmask;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
@@ -417,7 +422,7 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   // The port is in the new thread's TSD before the call returns: pthread_join reads it
   // to tell a running thread from an exited one.
   *reinterpret_cast<uint32_t*>(r.x18 + g_reg.mach_thread_self_offset) = port;
-  spawn(r, port);
+  spawn(r, port, flags);
   ILOG(kTrap, "  bsdthread_create: port %#x pthread %#llx sig %#llx flags %#x", port,
        (unsigned long long)a[3], (unsigned long long)*reinterpret_cast<uint64_t*>(a[3]), flags);
   return trap::Sys::ok(a[3]);

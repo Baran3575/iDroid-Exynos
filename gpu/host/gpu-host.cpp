@@ -94,6 +94,7 @@
 
 #include "gpu_link.h"
 
+#include "cpu_topology.h"
 #include "display_out.hpp"
 #include "frame_hint.hpp"
 
@@ -296,70 +297,19 @@ struct GpuPerf {
   // Under lock: each thread already given render priority, by the name it had: a thread whose
   // TID the kernel gives to another is not mistaken for the one that had it.
   std::unordered_map<int32_t, std::string> boosted_;
+  std::vector<int32_t> live_;
   std::chrono::steady_clock::time_point placed_at_{};  // under lock: the last full scan
 
   void init() {
-    // Detect P-cores (all clusters faster than the lowest-frequency efficiency cluster).
-    struct Pol { long max_khz; cpu_set_t mask; int count; };
-    Pol pols[16]{};
-    int npol = 0;
-    long min_khz = 0, max_khz = 0;
-    if (DIR* d = opendir("/sys/devices/system/cpu/cpufreq")) {
-      while (dirent* e = readdir(d)) {
-        if (strncmp(e->d_name, "policy", 6) != 0 || npol >= 16) continue;
-        char path[256], buf[256];
-        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/cpuinfo_max_freq", e->d_name);
-        FILE* f = fopen(path, "r");
-        if (!f) continue;
-        long khz = 0;
-        if (fscanf(f, "%ld", &khz) != 1) khz = 0;
-        fclose(f);
-        if (khz <= 0) continue;
-        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/related_cpus", e->d_name);
-        f = fopen(path, "r");
-        if (!f) continue;
-        size_t n = fread(buf, 1, sizeof buf - 1, f);
-        fclose(f);
-        buf[n] = '\0';
-        CPU_ZERO(&pols[npol].mask);
-        pols[npol].max_khz = khz;
-        const char* p = buf;
-        while (*p) {
-          while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
-          if (!*p) break;
-          char* end = nullptr;
-          long a = strtol(p, &end, 10);
-          if (end == p) break;
-          p = end;
-          long b = (*p == '-') ? strtol(p + 1, &end, 10) : a;
-          if (*p == '-' && end > p + 1) p = end;
-          for (long c = a; c <= b && c >= 0 && c < CPU_SETSIZE; ++c) {
-            if (!CPU_ISSET(static_cast<int>(c), &pols[npol].mask)) {
-              CPU_SET(static_cast<int>(c), &pols[npol].mask);
-              ++pols[npol].count;
-            }
-          }
-        }
-        if (pols[npol].count > 0) {
-          if (min_khz == 0 || khz < min_khz) min_khz = khz;
-          if (khz > max_khz) max_khz = khz;
-          ++npol;
-        }
-      }
-      closedir(d);
-    }
-    if (npol >= 2 && max_khz > min_khz + min_khz / 10) {
-      CPU_ZERO(&p_mask);
-      for (int i = 0; i < npol; ++i) {
-        if (pols[i].max_khz <= min_khz + min_khz / 20) continue;
-        for (int c = 0; c < CPU_SETSIZE; ++c) {
-          if (CPU_ISSET(c, &pols[i].mask) && !CPU_ISSET(c, &p_mask)) {
-            CPU_SET(c, &p_mask);
-            ++p_cpus;
-          }
-        }
-      }
-      has_p_cores = (p_cpus >= 4);
+    CpuTopology topo{};
+    cpu_topology_discover(&topo);
+    CPU_ZERO(&p_mask);
+    p_cpus = 0;
+    has_p_cores = false;
+    if (topo.nperflevels >= 2 && topo.p_cpus >= 4) {
+      p_mask = topo.p_mask;
+      p_cpus = topo.p_cpus;
+      has_p_cores = true;
     }
   }
 
@@ -386,12 +336,12 @@ struct GpuPerf {
       placed_at_ = now;
     else
       return;
-    std::unordered_set<int32_t> live;
+    live_.clear();
     if (DIR* d = opendir("/proc/self/task")) {
       while (dirent* e = readdir(d)) {
         if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
         int32_t tid = static_cast<int32_t>(atoi(e->d_name));
-        live.insert(tid);
+        live_.push_back(tid);
         char path[96], comm[64] = {};
         snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
         int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -409,8 +359,9 @@ struct GpuPerf {
       }
       closedir(d);
     }
+    std::sort(live_.begin(), live_.end());
     for (auto it = boosted_.begin(); it != boosted_.end();)
-      if (live.count(it->first)) ++it; else it = boosted_.erase(it);
+      if (std::binary_search(live_.begin(), live_.end(), it->first)) ++it; else it = boosted_.erase(it);
   }
 };
 
@@ -1062,21 +1013,21 @@ class Host {
   // not 0: until it comes, or `gone` says the asker has (kIOReturnAborted; the message is
   // posted all the same).
   template <typename Gone>
-  int32_t post(std::vector<uint8_t> message, uint32_t reply_type, std::vector<uint8_t>* reply,
-               uint64_t* out_seqno, Gone gone) {
+  int32_t post_bytes(const void* data_ptr, size_t size, uint32_t reply_type, std::vector<uint8_t>* reply,
+                     uint64_t* out_seqno, Gone gone) {
+    if (!data_ptr || size < sizeof(RgfxMsgHeader)) return kIOReturnBadArgument;
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t seqno;
     {
       std::lock_guard<std::mutex> posting(post_lock_);
       RgfxMsgHeader h = {};
-      memcpy(&h, message.data(), sizeof h);
-      h.size = static_cast<uint32_t>(message.size());
+      memcpy(&h, data_ptr, sizeof h);
+      h.size = static_cast<uint32_t>(size);
       h.seqno = seqno = ++seqno_;
-      memcpy(message.data(), &h, sizeof h);
       const uint64_t left = data - produced_ % data;
-      const uint64_t pad = left < message.size() ? left : 0;
+      const uint64_t pad = left < size ? left : 0;
       // Room for it: the host takes the ring as it is rung.
-      for (int spins = 0; data - (produced_ - load64(ring0_submit() + kConsumer)) < pad + message.size();
+      for (int spins = 0; data - (produced_ - load64(ring0_submit() + kConsumer)) < pad + size;
            spins++) {
         if (load32(ring0_submit() + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
         std::this_thread::sleep_for(std::chrono::microseconds(spins < 100 ? 50 : 1000));
@@ -1087,9 +1038,10 @@ class Host {
                sizeof words);
         produced_ += pad;
       }
-      memcpy(const_cast<uint8_t*>(ring0_submit() + RGFX_RING_HEADER_SIZE + produced_ % data),
-             message.data(), message.size());
-      produced_ += message.size();
+      uint8_t* dst = const_cast<uint8_t*>(ring0_submit() + RGFX_RING_HEADER_SIZE + produced_ % data);
+      memcpy(dst, &h, sizeof h);
+      if (size > sizeof h) memcpy(dst + sizeof h, static_cast<const uint8_t*>(data_ptr) + sizeof h, size - sizeof h);
+      produced_ += size;
       if (reply_type != 0) {
         std::lock_guard<std::mutex> hold(lock_);
         waiters_[seqno] = Waiter{reply_type, {}, false, h.type};
@@ -1116,6 +1068,11 @@ class Host {
     if (r == kIOReturnSuccess && reply) *reply = std::move(waiters_[seqno].reply);
     waiters_.erase(seqno);
     return r;
+  }
+  template <typename Gone>
+  int32_t post(std::vector<uint8_t> message, uint32_t reply_type, std::vector<uint8_t>* reply,
+               uint64_t* out_seqno, Gone gone) {
+    return post_bytes(message.data(), message.size(), reply_type, reply, out_seqno, gone);
   }
   int32_t post(std::vector<uint8_t> message, uint32_t reply_type = 0, std::vector<uint8_t>* reply = nullptr) {
     return post(std::move(message), reply_type, reply, nullptr, [] { return false; });
@@ -3159,10 +3116,8 @@ class Host {
         message.gen.cpu_gen = it->second.cpu_gen;
       }
     }
-    std::vector<uint8_t> bytes(cached ? sizeof message : sizeof message.show);
-    memcpy(bytes.data(), &message, bytes.size());
     uint64_t seqno = 0;
-    post(std::move(bytes), 0, nullptr, &seqno, [] { return false; });
+    post_bytes(&message, cached ? sizeof message : sizeof message.show, 0, nullptr, &seqno, [] { return false; });
     presents_[seqno] = surface;
     shown_surface_ = surface;
     shown_seqno_ = seqno;
