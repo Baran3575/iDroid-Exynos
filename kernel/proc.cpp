@@ -12,8 +12,10 @@
 #include "torch.h"
 
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -27,6 +29,7 @@
 #include <string_view>
 
 #include "commpage.h"
+#include "cpu_topology.h"
 #include "darwin.h"
 #include "ipc.h"
 #include "kevent.h"
@@ -280,6 +283,39 @@ int linux_signal_to_darwin(int sig) {
 
 namespace {
 const char* const kSlotNames[8] = {"personas", "audit"};
+
+// Inherited CPU affinity and discovered topology captured once before any guest exec
+// changes process affinity, so kCpuSchedDefault children always restore full CPU access.
+cpu_set_t g_base_affinity;
+bool g_has_base_affinity = false;
+CpuTopology g_sched_topo;
+bool g_has_sched_topo = false;
+int g_process_sched_tier = kCpuSchedDefault;
+
+void apply_process_scheduling(const char* path) {
+  const int tier = cpu_sched_classify_path(path);
+  g_process_sched_tier = tier;
+  const int nice_val = cpu_sched_nice_for_tier(tier);
+  (void)setpriority(PRIO_PROCESS, 0, nice_val);
+  if (!g_has_base_affinity || !g_has_sched_topo) return;
+  cpu_set_t target;
+  cpu_sched_affinity_for_tier(&g_sched_topo, tier, &g_base_affinity, &target);
+  (void)sched_setaffinity(0, sizeof target, &target);
+}
+}  // namespace
+
+void apply_thread_tier(int tier) {
+  if (g_process_sched_tier != kCpuSchedDefault || tier < 0) return;
+  if (!g_has_base_affinity || !g_has_sched_topo) return;
+  // Only adjust CPU affinity here: raising nice on unprivileged Android processes is
+  // irreversible (EACCES when lowering back) and would trap reused pool threads at nice +10.
+  cpu_set_t target;
+  cpu_sched_affinity_for_tier(&g_sched_topo, tier, &g_base_affinity, &target);
+  (void)sched_setaffinity(0, sizeof target, &target);
+}
+
+void apply_thread_qos(uint32_t pthread_priority) {
+  apply_thread_tier(cpu_sched_tier_from_pthread_priority(pthread_priority));
 }
 
 void* shared_slot(const char* name, size_t size) {
@@ -293,6 +329,12 @@ void* shared_slot(const char* name, size_t size) {
 }
 
 void init_first(int32_t pid) {
+  CPU_ZERO(&g_base_affinity);
+  if (sched_getaffinity(0, sizeof g_base_affinity, &g_base_affinity) == 0 && CPU_COUNT(&g_base_affinity) > 0) {
+    g_has_base_affinity = true;
+  }
+  cpu_topology_discover(&g_sched_topo);
+  g_has_sched_topo = true;
   g = shm::make<Table>();
   g->next_pid = pid + 1;
   g->mem_level = 80;  // until the first pressure look, as this level always answered
@@ -357,6 +399,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     prctl(PR_SET_NAME, base ? base + 1 : path_buf, 0, 0, 0);
     log_program(base ? base + 1 : path_buf);
   }
+  apply_process_scheduling(path_buf);
 
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   iosurface::reset();

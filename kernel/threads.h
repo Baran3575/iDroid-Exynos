@@ -24,7 +24,7 @@ struct Registration {
 extern Registration g_reg;
 
 // Starts a host thread that enters guest code with these registers.
-void spawn(const GuestRegs& r, uint32_t thread_port);
+void spawn(const GuestRegs& r, uint32_t thread_port, uint32_t bsdthread_flags = 0);
 
 trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a);
 trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a);
