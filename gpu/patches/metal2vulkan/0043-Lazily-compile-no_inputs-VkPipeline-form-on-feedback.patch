@@ -131,3 +131,45 @@ index 8a033c8274675355ee09cd014877b8e9eb70c057..5dc0d884a3534784427cd7482694f972
  //!
  //! `llvm-as` assembles the fixture; without it a device test skips visibly.
  
+diff --git a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs b/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
+index 2881a1b..03785d1 100644
+--- a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
++++ b/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
+@@ -250,13 +250,36 @@ mod on_device {
+             ];
+             let (form, want) = match looped {
+                 true => ("the feedback loop", [2, 0, 0, 0, 0, 0]),
+-                false => ("the no inputs form, its shadow", [0, 0, 0, 1, 0, 0]),
++                // Lazy no_inputs specialization builds the two bare pipelines on first mixed use.
++                false => ("the no inputs form, its shadow", [0, 0, 0, 1, 2, 0]),
+             };
+             assert_eq!(
+                 counted, want,
+                 "{name}: loop reads, in-place reads, in-pass barriers, copies, pipelines made and \
+                  first-use waits through {form}"
+             );
++            let before_reuse = counters.metrics();
++            let repeat_cb = queue.command_buffer().expect("a command buffer");
++            let mut repeat_encoder = (repeat_cb.render_command_encoder(&pass))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            draw(repeat_encoder.set_vertex_buffer(Some(&positions), 0, 0));
++            draw(repeat_encoder.set_vertex_buffer(Some(&colors), 0, 1));
++            draw(repeat_encoder.set_fragment_texture(Some(&color), 0));
++            draw(repeat_encoder.set_render_pipeline_state(&reading));
++            draw(repeat_encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++            draw(repeat_encoder.set_render_pipeline_state(&plain));
++            draw(repeat_encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
++            repeat_encoder.end_encoding();
++            run(name, &repeat_cb);
++            let after_reuse = counters.metrics();
++            assert_eq!(
++                (
++                    after_reuse.pipelines_created - before_reuse.pipelines_created,
++                    after_reuse.first_use_waits - before_reuse.first_use_waits,
++                ),
++                (0, 0),
++                "{name}: repeated mixed-input pass reuses cached pipelines"
++            );
+             let texels = READ_PLUS_GREEN.repeat((SIDE * SIDE) as usize);
+             assert_eq!(read(&color, 4), texels, "{name}: every texel of colour 0");
+             println!(

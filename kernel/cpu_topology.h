@@ -419,6 +419,18 @@ static inline int cpu_sched_bsdthread_create_qos_tier(uint32_t flags) {
   return tier >= 0 ? tier : kCpuSchedDefault;
 }
 
+// Decodes a workqueue upcall_flags QoS index (PRIO_QOS = 0x4000, bits 0..11 hold 1..6)
+// so a reused worker resets any prior utility/background E-core affinity to the new
+// request's QoS tier (or kCpuSchedDefault when unspecified).
+static inline int cpu_sched_wq_upcall_qos_tier(uint32_t upcall_flags) {
+  static const uint32_t kWqPrioQosFlag = 0x00004000u;
+  if ((upcall_flags & kWqPrioQosFlag) == 0) return kCpuSchedDefault;
+  const uint32_t qos = upcall_flags & 0xfffu;
+  if (qos >= 5u) return kCpuSchedUi;          // USER_INITIATED (5), USER_INTERACTIVE (6)
+  if (qos >= 1u && qos <= 3u) return kCpuSchedBackground;  // MAINT (1), BG (2), UTILITY (3)
+  return kCpuSchedDefault;
+}
+
 // Returns the target Linux nice value for a scheduling tier.
 static inline int cpu_sched_nice_for_tier(int tier) {
   switch (tier) {
