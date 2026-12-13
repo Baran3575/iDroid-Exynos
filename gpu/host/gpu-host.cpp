@@ -907,6 +907,8 @@ class Host {
         irq_changed_.wait(hold, [&] { return raised_ != serviced; });
         serviced = raised_;
       }
+      bool copied = false;
+      std::vector<std::pair<uint64_t, std::pair<uint32_t, std::vector<uint8_t>>>> pending_replies;
       for (;;) {
         uint64_t produced = load64(ring0_complete() + kProducer);
         while (consumed_ != produced) {
@@ -928,26 +930,37 @@ class Host {
             auto pending = copies_.find(h.seqno);
             if (pending != copies_.end()) {
               pending->second = CopyState::kDrawn;
-              copy_changed_.notify_all();
+              copied = true;
             }
             continue;
           }
           if (h.type == RGFX_EVT_COMPLETE && present_answered(h.seqno, status_of(bytes))) continue;
-          std::lock_guard<std::mutex> hold(lock_);
-          auto it = waiters_.find(h.seqno);
-          if (it != waiters_.end() && it->second.type == h.type) {
-            it->second.reply = std::move(bytes);
-            it->second.done = true;
-            replies_changed_.notify_all();
-          }
+          pending_replies.push_back({h.seqno, {h.type, std::move(bytes)}});
         }
         arm_control();
         if (load64(ring0_complete() + kProducer) == consumed_) break;
       }
+      if (copied) copy_changed_.notify_all();
+      if (!pending_replies.empty()) {
+        bool woke_waiter = false;
+        {
+          std::lock_guard<std::mutex> hold(lock_);
+          for (auto& [seqno, msg] : pending_replies) {
+            auto it = waiters_.find(seqno);
+            if (it != waiters_.end() && it->second.type == msg.first) {
+              it->second.reply = std::move(msg.second);
+              it->second.done = true;
+              woke_waiter = true;
+            }
+          }
+        }
+        if (woke_waiter) replies_changed_.notify_all();
+      }
       take_display_ring();
+      bool completed = false;
+      std::vector<std::shared_ptr<Client>> woke_clients;
       {
         std::lock_guard<std::mutex> hold(lock_);
-        bool completed = false;
         for (auto& [id, c] : clients_) {
           bool client_woke = false;
           for (Queue& q : c->queues) {
@@ -962,10 +975,11 @@ class Host {
               client_woke = true;
             }
           }
-          if (client_woke) c->wakes_changed.notify_all();
+          if (client_woke) woke_clients.push_back(c);
         }
-        if (completed) queues_changed_.notify_all();
       }
+      for (const auto& c : woke_clients) c->wakes_changed.notify_all();
+      if (completed) queues_changed_.notify_all();
     }
   }
 
@@ -975,6 +989,7 @@ class Host {
     const uint64_t at = display_complete_.load();
     if (!at) return;
     volatile uint8_t* ring = region_ + at;
+    std::vector<RgfxEventSignalled> signalled;
     for (;;) {
       const uint64_t produced = load64(ring + kProducer);
       while (display_consumed_ != produced) {
@@ -991,20 +1006,26 @@ class Host {
           memcpy(&s, const_cast<uint8_t*>(rec), sizeof s);
         display_consumed_ += words[1];
         store64(ring + kConsumer, display_consumed_);
-        if (!s.obj_id) continue;
-        std::lock_guard<std::mutex> hold(lock_);
-        bool advanced = false;
-        for (auto& [name, e] : events_) {
-          if (e.display_obj == s.obj_id && e.value < s.value) {
-            e.value = s.value;
-            advanced = true;
-          }
-        }
-        if (advanced) events_changed_.notify_all();
+        if (s.obj_id) signalled.push_back(s);
       }
       store32(ring + kArmed, 1);
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
       if (load64(ring + kProducer) == display_consumed_) break;
+    }
+    if (!signalled.empty()) {
+      bool advanced = false;
+      {
+        std::lock_guard<std::mutex> hold(lock_);
+        for (const auto& s : signalled) {
+          for (auto& [name, e] : events_) {
+            if (e.display_obj == s.obj_id && e.value < s.value) {
+              e.value = s.value;
+              advanced = true;
+            }
+          }
+        }
+      }
+      if (advanced) events_changed_.notify_all();
     }
   }
 
@@ -1203,7 +1224,7 @@ class Host {
   }
 
   Client* new_client(int peer) {
-    auto c = std::make_unique<Client>();
+    auto c = std::make_shared<Client>();
     identify_peer(peer, *c);
     uint64_t key = 0;
     int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
@@ -1743,18 +1764,20 @@ class Host {
         if (type == RGFX_CMD_TEXTURE_FROM_IOSURFACE && size >= sizeof(RgfxTextureFromIOSurface))
           prepare_surface_texture(c, message);
         int32_t r = post(std::move(message), reply_type, &reply, &seqno, gone);
-        bool closed_since;
-        {
-          std::lock_guard<std::mutex> hold(lock_);
-          closed_since = c.closed;
-        }
-        if (rgfxSubmitDestroysBehind(type, true, r == kIOReturnAborted, closed_since)) {
-          // Not answered for an asker that has gone, or made for a context that is closing:
-          // destroyed, so the device keeps nothing of it.
-          RgfxObjectDestroy destroy = {};
-          destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
-          destroy.obj_id = obj_id;
-          post(bytes_of(destroy));
+        if (rgfxSubmitDestroysBehind(type, true, r == kIOReturnAborted, true)) {
+          bool closed_since;
+          {
+            std::lock_guard<std::mutex> hold(lock_);
+            closed_since = c.closed;
+          }
+          if (rgfxSubmitDestroysBehind(type, true, r == kIOReturnAborted, closed_since)) {
+            // Not answered for an asker that has gone, or made for a context that is closing:
+            // destroyed, so the device keeps nothing of it.
+            RgfxObjectDestroy destroy = {};
+            destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
+            destroy.obj_id = obj_id;
+            post(bytes_of(destroy));
+          }
         }
         // Only the device's own refusal: the reflection's status, not a transport error or an
         // asker that went away.
@@ -3227,7 +3250,7 @@ class Host {
   };
   static constexpr auto kRefusalCacheTtl = std::chrono::seconds(30);
   std::unordered_map<uint64_t, RefusedPipeline> refused_pipelines_;
-  std::map<uint64_t, std::unique_ptr<Client>> clients_;
+  std::map<uint64_t, std::shared_ptr<Client>> clients_;
   uint64_t client_ids_ = 0;
   RgfxContextSlots slots_ = kRgfxContextSlotsEmpty;
   uint32_t context_units_ = kRgfxContextOldSpanUnits;
