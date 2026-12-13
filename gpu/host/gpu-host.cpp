@@ -983,7 +983,6 @@ class Host {
           for (Queue& q : c->queues) {
             volatile uint8_t* complete = region_ + q.create.complete_offset;
             uint64_t producer = load64(complete + kProducer);
-            if (g_verbose) note_posted(*c, q);
             if (producer == q.last_producer) continue;
             completed |= note_completed(*c, q, complete, producer);
             q.last_producer = producer;
@@ -997,6 +996,7 @@ class Host {
       }
       for (const auto& c : woke_clients) c->wakes_changed.notify_all();
       if (completed) queues_changed_.notify_all();
+      if (g_verbose) note_all_posted();
     }
   }
 
@@ -2271,6 +2271,116 @@ class Host {
       at += words[1];
     }
     return moved;
+  }
+
+  struct PostedDelta {
+    std::shared_ptr<Client> client;
+    uint64_t queue_obj_id = 0;
+    uint64_t submit_offset = 0;
+    uint32_t submit_data_size = 0;
+    uint64_t posted_seen = 0;
+    uint64_t new_seen = 0;
+    uint64_t posted_buffers = 0;
+    uint64_t posted_bytes = 0;
+    uint64_t passes = 0;
+    uint64_t computes = 0;
+    uint64_t blits = 0;
+    uint64_t draws = 0;
+    uint64_t dispatches = 0;
+  };
+
+  void scan_posted_counts(PostedDelta& d) {
+    volatile uint8_t* ring = region_ + d.submit_offset;
+    const uint64_t data = d.submit_data_size;
+    const uint64_t producer = load64(ring + kProducer);
+    if (!data || !d.posted_seen || producer - d.posted_seen > data) {
+      d.new_seen = producer;
+      return;
+    }
+    for (uint64_t at = d.posted_seen; at + 8 <= producer;) {
+      const uint8_t* entry = const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + at % data);
+      uint32_t words[2];
+      memcpy(words, entry, sizeof words);
+      if (words[1] < 8 || words[1] % 8 || words[1] > data - at % data || words[1] > producer - at) break;
+      const uint8_t* bytes = nullptr;
+      size_t length = 0;
+      if (words[0] == RGFX_CMD_COMMAND_BUFFER && words[1] >= sizeof(RgfxCommandBuffer)) {
+        bytes = entry;
+        length = words[1];
+      } else if (words[0] == RGFX_CMD_COMMAND_BUFFER_IN_REGION && words[1] >= sizeof(RgfxCommandBufferInRegion)) {
+        RgfxCommandBufferInRegion ref;
+        memcpy(&ref, entry, sizeof ref);
+        if (ref.byte_length >= sizeof(RgfxCommandBuffer) && ref.byte_length <= (64u << 20) &&
+            ref.region_offset <= size_ && ref.byte_length <= size_ - ref.region_offset) {
+          bytes = const_cast<uint8_t*>(region_ + ref.region_offset);
+          length = ref.byte_length;
+        }
+      }
+      if (bytes) {
+        ++d.posted_buffers;
+        d.posted_bytes += length;
+        for (uint64_t o = sizeof(RgfxCommandBuffer); o + sizeof(RgfxOpHeader) <= length;) {
+          RgfxOpHeader h;
+          memcpy(&h, bytes + o, sizeof h);
+          if (h.len < sizeof h || h.len % 8 || h.len > length - o) break;
+          if (h.tag == 1) ++d.passes;
+          else if (h.tag == 2) ++d.computes;
+          else if (h.tag == 3) ++d.blits;
+          else if (h.tag >= 4102 && h.tag <= 4113) ++d.draws;
+          else if (h.tag >= 8205 && h.tag <= 8208) ++d.dispatches;
+          o += h.len;
+        }
+      }
+      at += words[1];
+    }
+    d.new_seen = producer;
+  }
+
+  // -v: scan submitted command buffers after completion wakeups have been sent, and off lock_
+  // in the non-trace case so shared-memory parsing does not block Submit/WaitCompletions.
+  void note_all_posted() {
+    if (g_trace) {
+      std::lock_guard<std::mutex> hold(lock_);
+      for (auto& [id, c] : clients_) {
+        for (Queue& q : c->queues) note_posted(*c, q);
+      }
+      return;
+    }
+    std::vector<PostedDelta> work;
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      for (auto& [id, c] : clients_) {
+        for (Queue& q : c->queues) {
+          const uint64_t producer = load64(region_ + q.create.submit_offset + kProducer);
+          if (producer == q.posted_seen) continue;
+          PostedDelta d;
+          d.client = c;
+          d.queue_obj_id = q.create.obj_id;
+          d.submit_offset = q.create.submit_offset;
+          d.submit_data_size = q.create.submit_data_size;
+          d.posted_seen = q.posted_seen;
+          work.push_back(std::move(d));
+        }
+      }
+    }
+    if (work.empty()) return;
+    for (auto& d : work) scan_posted_counts(d);
+    std::lock_guard<std::mutex> hold(lock_);
+    for (const auto& d : work) {
+      d.client->posted_buffers += d.posted_buffers;
+      d.client->posted_bytes += d.posted_bytes;
+      d.client->passes += d.passes;
+      d.client->computes += d.computes;
+      d.client->blits += d.blits;
+      d.client->draws += d.draws;
+      d.client->dispatches += d.dispatches;
+      for (Queue& q : d.client->queues) {
+        if (q.create.obj_id == d.queue_obj_id) {
+          q.posted_seen = d.new_seen;
+          break;
+        }
+      }
+    }
   }
 
   // -v: what a client posted on a queue since the last look (lock_ held, the service thread):
