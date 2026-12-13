@@ -907,8 +907,36 @@ class Host {
         irq_changed_.wait(hold, [&] { return raised_ != serviced; });
         serviced = raised_;
       }
+      struct PendingReply {
+        uint64_t seqno;
+        uint32_t type;
+        std::vector<uint8_t> bytes;
+      };
+      std::vector<PendingReply> pending_replies;
+      static constexpr size_t kBatchLimit = 64;
+      auto flush_control = [&](bool& copied) {
+        if (copied) {
+          copy_changed_.notify_all();
+          copied = false;
+        }
+        if (!pending_replies.empty()) {
+          bool woke_waiter = false;
+          {
+            std::lock_guard<std::mutex> hold(lock_);
+            for (auto& msg : pending_replies) {
+              auto it = waiters_.find(msg.seqno);
+              if (it != waiters_.end() && it->second.type == msg.type) {
+                it->second.reply = std::move(msg.bytes);
+                it->second.done = true;
+                woke_waiter = true;
+              }
+            }
+          }
+          pending_replies.clear();
+          if (woke_waiter) replies_changed_.notify_all();
+        }
+      };
       bool copied = false;
-      std::vector<std::pair<uint64_t, std::pair<uint32_t, std::vector<uint8_t>>>> pending_replies;
       for (;;) {
         uint64_t produced = load64(ring0_complete() + kProducer);
         while (consumed_ != produced) {
@@ -932,29 +960,16 @@ class Host {
               pending->second = CopyState::kDrawn;
               copied = true;
             }
+            if (pending_replies.size() >= kBatchLimit || copied) flush_control(copied);
             continue;
           }
           if (h.type == RGFX_EVT_COMPLETE && present_answered(h.seqno, status_of(bytes))) continue;
-          pending_replies.push_back({h.seqno, {h.type, std::move(bytes)}});
+          pending_replies.push_back({h.seqno, h.type, std::move(bytes)});
+          if (pending_replies.size() >= kBatchLimit) flush_control(copied);
         }
+        flush_control(copied);
         arm_control();
         if (load64(ring0_complete() + kProducer) == consumed_) break;
-      }
-      if (copied) copy_changed_.notify_all();
-      if (!pending_replies.empty()) {
-        bool woke_waiter = false;
-        {
-          std::lock_guard<std::mutex> hold(lock_);
-          for (auto& [seqno, msg] : pending_replies) {
-            auto it = waiters_.find(seqno);
-            if (it != waiters_.end() && it->second.type == msg.first) {
-              it->second.reply = std::move(msg.second);
-              it->second.done = true;
-              woke_waiter = true;
-            }
-          }
-        }
-        if (woke_waiter) replies_changed_.notify_all();
       }
       take_display_ring();
       bool completed = false;
@@ -983,6 +998,24 @@ class Host {
     }
   }
 
+  void flush_display_signals(std::vector<RgfxEventSignalled>& signalled) {
+    if (signalled.empty()) return;
+    bool advanced = false;
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      for (const auto& s : signalled) {
+        for (auto& [name, e] : events_) {
+          if (e.display_obj == s.obj_id && e.value < s.value) {
+            e.value = s.value;
+            advanced = true;
+          }
+        }
+      }
+    }
+    signalled.clear();
+    if (advanced) events_changed_.notify_all();
+  }
+
   // The display's listen queue's completion ring (the service thread's): each value another
   // holder gave one of the display's events, taken as the control ring's answers are.
   void take_display_ring() {
@@ -990,6 +1023,7 @@ class Host {
     if (!at) return;
     volatile uint8_t* ring = region_ + at;
     std::vector<RgfxEventSignalled> signalled;
+    static constexpr size_t kDisplayBatchLimit = 64;
     for (;;) {
       const uint64_t produced = load64(ring + kProducer);
       while (display_consumed_ != produced) {
@@ -997,6 +1031,7 @@ class Host {
         uint32_t words[2];
         memcpy(words, const_cast<uint8_t*>(rec), sizeof words);
         if (words[1] < 8 || words[1] % 8 || words[1] > kDisplayRing - display_consumed_ % kDisplayRing) {
+          flush_display_signals(signalled);
           say("a broken record on the display's ring (type %u, size %u)", words[0], words[1]);
           display_complete_.store(0);
           return;
@@ -1006,26 +1041,15 @@ class Host {
           memcpy(&s, const_cast<uint8_t*>(rec), sizeof s);
         display_consumed_ += words[1];
         store64(ring + kConsumer, display_consumed_);
-        if (s.obj_id) signalled.push_back(s);
+        if (s.obj_id) {
+          signalled.push_back(s);
+          if (signalled.size() >= kDisplayBatchLimit) flush_display_signals(signalled);
+        }
       }
+      flush_display_signals(signalled);
       store32(ring + kArmed, 1);
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
       if (load64(ring + kProducer) == display_consumed_) break;
-    }
-    if (!signalled.empty()) {
-      bool advanced = false;
-      {
-        std::lock_guard<std::mutex> hold(lock_);
-        for (const auto& s : signalled) {
-          for (auto& [name, e] : events_) {
-            if (e.display_obj == s.obj_id && e.value < s.value) {
-              e.value = s.value;
-              advanced = true;
-            }
-          }
-        }
-      }
-      if (advanced) events_changed_.notify_all();
     }
   }
 

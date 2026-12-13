@@ -374,6 +374,12 @@ void test_exynos_2500_2600_and_qos() {
     cpu_sched_affinity_for_tier(&exynos, child_tier, &full, &child_out);
     check(CPU_COUNT(&child_out) == 6 && CPU_ISSET(4, &child_out) && !CPU_ISSET(0, &child_out),
           "utility parent creating user-initiated child restores P-core mask from process base");
+    check(cpu_sched_wq_upcall_qos_tier(0x00044006u) == kCpuSchedUi,
+          "workqueue reuse with USER_INTERACTIVE upcall maps to P-core UI tier");
+    check(cpu_sched_wq_upcall_qos_tier(0x00044003u) == kCpuSchedBackground,
+          "workqueue reuse with UTILITY upcall maps to E-core background tier");
+    check(cpu_sched_wq_upcall_qos_tier(0x00040000u) == kCpuSchedDefault,
+          "workqueue reuse without PRIO_QOS resets to default tier");
   }
 }
 

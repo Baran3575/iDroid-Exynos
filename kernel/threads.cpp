@@ -329,6 +329,7 @@ void park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
       park_until_request(w);
       if (wq_regs(*w, w->req.upcall_flags, true, &r)) break;
     }
+    proc::apply_thread_tier(cpu_sched_wq_upcall_qos_tier(w->req.upcall_flags));
     restart(c, r);
     return;
   }
@@ -345,6 +346,7 @@ void park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
     park_until_request(w);
     if (wq_regs(*w, w->req.upcall_flags, true, &r)) break;
   }
+  proc::apply_thread_tier(cpu_sched_wq_upcall_qos_tier(w->req.upcall_flags));
   restart(c, r);
 }
 
