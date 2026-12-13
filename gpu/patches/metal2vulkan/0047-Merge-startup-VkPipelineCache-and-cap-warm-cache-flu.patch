@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "google-labs-stitch[bot]"
+ <315546542+google-labs-stitch[bot]@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 09:37:00 +0000
+Subject: [PATCH] Merge startup VkPipelineCache and cap warm cache flush
+ threshold
+
+Merge the early startup VkPipelineCache into the seeded cache via
+vkMergePipelineCaches once idle (during reap() or close()) instead of
+discarding it, so pipelines compiled during startup before disk seeding
+finishes are persisted. Also cap the quiet-window flush growth threshold
+at 1 MiB (MAX_WRITE_GROWTH_BYTES) so warm multi-megabyte Xclipse caches
+still persist newly compiled pipelines rather than waiting for 25% of
+20-60 MiB before Android kills gpu-host.
+
+Upstream-Status: Pending
+Signed-off-by: Baran Yilmaz <gereksiz343575@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/cache.rs      | 114 ++++++++++++++----
+ .../metal2vulkan-runtime/src/tests/cache.rs   |  29 +++++
+ 2 files changed, 120 insertions(+), 23 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 784988530109433f64f2b74df188c825c6b91c6e..6dc4ef39d4a7993ca0b3964844e7c6f673efea8e 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -177,6 +177,23 @@ const QUIET_NANOS: u64 = 20_000_000;
+ /// rather than quiesced then lost up to half of what it compiled, every boot, which on a driver
+ /// whose creates are slow (PowerVR's, tens of milliseconds each) is seconds of stalls again.
+ const WRITE_GROWTH_QUARTERS: u64 = 1;
++/// Maximum byte growth required before persisting a warm pipeline cache (1 MiB). Keeps the 25%
++/// proportional bound for small caches while ensuring warm multi-megabyte caches (e.g. 20-60 MiB
++/// on Samsung Xclipse) still persist newly compiled pipelines during quiet windows rather than
++/// losing them if Android kills gpu-host before a clean quiesce.
++pub(crate) const MAX_WRITE_GROWTH_BYTES: u64 = 1 << 20;
++
++/// Whether a pipeline cache whose data is `size` bytes should be written over a last-written size
++/// of `written` bytes during a quiet look.
++pub(crate) fn should_write_pipeline_cache(size: u64, written: u64) -> bool {
++    if size <= written {
++        return false;
++    }
++    let step = (written / 4)
++        .saturating_mul(WRITE_GROWTH_QUARTERS)
++        .min(MAX_WRITE_GROWTH_BYTES);
++    size >= written.saturating_add(step)
++}
+ /// The age past which a blob's temporary file ([`write_whole`]) is a write's that ended before its
+ /// rename, its process killed or crashed, and the seed's prune removes it ([`prune_blobs`]): a
+ /// write's file lives only for that write. A younger one, of a write another process may still
+@@ -1178,13 +1195,22 @@ struct Pipelines {
+     seeding: bool,
+     /// The cache creations take; none where the driver made none.
+     current: Option<Arc<PipelineCache>>,
+-    /// The caches a fresh one or the blob's replaced, each destroyed once no creation holds it.
+-    retired: Vec<Arc<PipelineCache>>,
++    /// The caches a fresh one or the blob's replaced, each destroyed once no creation holds it
++    /// (merging the startup empty cache into the seeded cache first when idle).
++    retired: Vec<RetiredCache>,
+     /// The size of the current cache's data when the blob was last written from it, or its write
+     /// skipped past the bound, or when it was made: what the next write must grow past.
+     written: u64,
+ }
+ 
++/// A retired `VkPipelineCache` awaiting destruction once no creation holds it.
++struct RetiredCache {
++    cache: Arc<PipelineCache>,
++    /// Whether this cache holds early startup pipelines compiled before seeding finished and
++    /// should be merged into `current` via `vkMergePipelineCaches` before destruction.
++    merge: bool,
++}
++
+ /// A `VkPipelineCache` of the device's, held by each creation through it.
+ pub(crate) struct PipelineCache(vk::PipelineCache);
+ 
+@@ -1722,8 +1748,12 @@ impl Caches {
+         // SAFETY: the cache is the device's, and no creation takes it yet.
+         let written = unsafe { data_size(device, seeded) };
+         let mut pipelines = lock(&self.pipelines);
+-        let empty = pipelines.current.replace(Arc::new(PipelineCache(seeded)));
+-        pipelines.retired.extend(empty);
++        if let Some(empty) = pipelines.current.replace(Arc::new(PipelineCache(seeded))) {
++            pipelines.retired.push(RetiredCache {
++                cache: empty,
++                merge: true,
++            });
++        }
+         pipelines.written = written;
+         pipelines.seeding = false;
+         drop(pipelines);
+@@ -1831,8 +1861,12 @@ impl Caches {
+             // SAFETY: the cache is the device's.
+             let fresh_size = unsafe { data_size(device, fresh) };
+             let mut pipelines = lock(&self.pipelines);
+-            let old = pipelines.current.replace(Arc::new(PipelineCache(fresh)));
+-            pipelines.retired.extend(old);
++            if let Some(old) = pipelines.current.replace(Arc::new(PipelineCache(fresh))) {
++                pipelines.retired.push(RetiredCache {
++                    cache: old,
++                    merge: false,
++                });
++            }
+             pipelines.written = fresh_size;
+             drop(pipelines);
+             counters.set(Gauge::PipelineCacheBytes, fresh_size);
+@@ -1842,10 +1876,7 @@ impl Caches {
+         let written = lock(&self.pipelines).written;
+         let path = self
+             .blob_to_write()
+-            .filter(|_| {
+-                size > written
+-                    && size >= written.saturating_add(written / 4 * WRITE_GROWTH_QUARTERS)
+-            })?;
++            .filter(|_| should_write_pipeline_cache(size, written))?;
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         counters.read_cache_data();
+         // SAFETY: the cache is the device's.
+@@ -1853,21 +1884,46 @@ impl Caches {
+         Some((path, data, size))
+     }
+ 
+-    /// Destroys each replaced cache that no creation holds.
++    /// Destroys each replaced cache that no creation holds, merging any idle startup cache into
++    /// the seeded current cache first so pipelines compiled before seeding finished are persisted.
+     ///
+     /// # Safety
+     ///
+     /// `device` is the device of the caches.
+     unsafe fn reap(&self, device: &ash::Device) {
+-        let mut pipelines = lock(&self.pipelines);
+-        // A replaced cache is never handed out again: once the list holds its last reference,
+-        // no creation holds it.
+-        let (idle, held) =
+-            (pipelines.retired.drain(..)).partition(|old| Arc::strong_count(old) == 1);
+-        pipelines.retired = held;
+-        drop(pipelines);
++        let (to_merge, to_destroy) = {
++            let mut pipelines = lock(&self.pipelines);
++            // A replaced cache is never handed out again: once the list holds its last reference,
++            // no creation holds it.
++            let (idle, held): (Vec<_>, Vec<_>) =
++                (pipelines.retired.drain(..)).partition(|old| Arc::strong_count(&old.cache) == 1);
++            pipelines.retired = held;
++            let (mergeable, plain): (Vec<_>, Vec<_>) = idle.into_iter().partition(|old| old.merge);
++            let to_destroy: Vec<Arc<PipelineCache>> = plain.into_iter().map(|r| r.cache).collect();
++            (mergeable, to_destroy)
++        };
++        if !to_merge.is_empty() {
++            if let Some(alone) = self.alone() {
++                let current = lock(&self.pipelines).current.clone();
++                if let Some(current) = current {
++                    let srcs: Vec<vk::PipelineCache> = to_merge.iter().map(|r| r.cache.0).collect();
++                    // SAFETY: `alone` guarantees no creation runs on `current`, and `strong_count == 1`
++                    // guarantees no creation holds any cache in `srcs`.
++                    if unsafe { device.merge_pipeline_caches(current.0, &srcs) }.is_ok() {
++                        self.grown.store(true, SeqCst);
++                    }
++                }
++                drop(alone);
++                // SAFETY: the caches are the device's, and no creation holds them.
++                unsafe { destroy(device, to_merge.into_iter().map(|r| r.cache)) };
++            } else {
++                // A creation is in flight; keep mergeable startup caches until the next quiet reap
++                // so we never stall a pipeline creation.
++                lock(&self.pipelines).retired.extend(to_merge);
++            }
++        }
+         // SAFETY: the caches are the device's, and no creation holds them.
+-        unsafe { destroy(device, idle) };
++        unsafe { destroy(device, to_destroy) };
+     }
+ 
+     /// The device's blob, where it keeps one and its directory is writable.
+@@ -1970,11 +2026,24 @@ impl Caches {
+     ///
+     /// `device` is the device of the caches, and no creation runs.
+     pub(crate) unsafe fn close(&self, device: &ash::Device, counters: &Counters) {
+-        let (current, written) = {
++        let (current, written, retired) = {
+             let mut pipelines = lock(&self.pipelines);
+-            (pipelines.current.take(), pipelines.written)
++            (
++                pipelines.current.take(),
++                pipelines.written,
++                std::mem::take(&mut pipelines.retired),
++            )
+         };
+         if let Some(current) = &current {
++            let srcs: Vec<vk::PipelineCache> = retired
++                .iter()
++                .filter(|r| r.merge)
++                .map(|r| r.cache.0)
++                .collect();
++            if !srcs.is_empty() {
++                // SAFETY: the caches are the device's, and no creation runs.
++                let _ = unsafe { device.merge_pipeline_caches(current.0, &srcs) };
++            }
+             // SAFETY: the cache is the device's.
+             let size = unsafe { data_size(device, current.0) };
+             if let Some(path) = self.blob_to_write().filter(|_| size != written) {
+@@ -1986,9 +2055,8 @@ impl Caches {
+                 }
+             }
+         }
+-        let mut pipelines = lock(&self.pipelines);
+         // SAFETY: the caches are the device's, and no creation runs.
+-        unsafe { destroy(device, pipelines.retired.drain(..).chain(current)) };
++        unsafe { destroy(device, retired.into_iter().map(|r| r.cache).chain(current)) };
+         counters.set(Gauge::PipelineCacheBytes, 0);
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/cache.rs b/crates/metal2vulkan-runtime/src/tests/cache.rs
+index 340101bb06909d2c886f5811441377519192ddb3..c979ecd677b27d919a9e7c0a3b80eec8b43bd4f6 100644
+--- a/crates/metal2vulkan-runtime/src/tests/cache.rs
++++ b/crates/metal2vulkan-runtime/src/tests/cache.rs
+@@ -1163,3 +1163,32 @@ fn stores_in_threads_and_processes_racing_writes_moves_and_flips_corrupt_nothing
+         assert_ne!(read, Some(false), "key {k} whole");
+     }
+ }
++
++#[test]
++fn pipeline_cache_write_threshold_caps_growth_for_warm_caches() {
++    use crate::cache::{should_write_pipeline_cache, MAX_WRITE_GROWTH_BYTES};
++
++    // Empty cache never writes.
++    assert!(!should_write_pipeline_cache(0, 0));
++    // First non-empty snapshot always writes.
++    assert!(should_write_pipeline_cache(1, 0));
++    assert!(should_write_pipeline_cache(4096, 0));
++
++    // Small caches still use the 25% growth threshold (>= written + written / 4).
++    assert!(!should_write_pipeline_cache(1000, 1000));
++    assert!(!should_write_pipeline_cache(1249, 1000));
++    assert!(should_write_pipeline_cache(1250, 1000));
++
++    // Warm multi-megabyte caches cap the required growth at MAX_WRITE_GROWTH_BYTES
++    // so new pipelines compiled in short sessions are persisted instead of waiting
++    // for 25% of a 20-60 MiB cache.
++    let warm = 20 * 1024 * 1024;
++    assert!(!should_write_pipeline_cache(
++        warm + MAX_WRITE_GROWTH_BYTES - 1,
++        warm
++    ));
++    assert!(should_write_pipeline_cache(
++        warm + MAX_WRITE_GROWTH_BYTES,
++        warm
++    ));
++}
