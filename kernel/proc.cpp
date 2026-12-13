@@ -292,10 +292,12 @@ bool g_has_base_affinity = false;
 CpuTopology g_sched_topo;
 bool g_has_sched_topo = false;
 int g_process_sched_tier = kCpuSchedDefault;
+thread_local int t_applied_tier = -1;
 
 void apply_process_scheduling(const char* path) {
   const int tier = cpu_sched_classify_path(path);
   g_process_sched_tier = tier;
+  t_applied_tier = -1;
   const int nice_val = cpu_sched_nice_for_tier(tier);
   (void)setpriority(PRIO_PROCESS, 0, nice_val);
   if (!g_has_base_affinity || !g_has_sched_topo) return;
@@ -308,11 +310,18 @@ void apply_process_scheduling(const char* path) {
 void apply_thread_tier(int tier) {
   if (g_process_sched_tier != kCpuSchedDefault || tier < 0) return;
   if (!g_has_base_affinity || !g_has_sched_topo) return;
+  if (t_applied_tier == tier) return;
   // Only adjust CPU affinity here: raising nice on unprivileged Android processes is
   // irreversible (EACCES when lowering back) and would trap reused pool threads at nice +10.
   cpu_set_t target;
-  cpu_sched_affinity_for_tier(&g_sched_topo, tier, &g_base_affinity, &target);
+  const int restricted = cpu_sched_affinity_for_tier(&g_sched_topo, tier, &g_base_affinity, &target);
+  if (restricted == 0 && t_applied_tier < 0) {
+    // Thread already holds base_affinity (e.g. homogeneous CPU or <4 P-cores); avoid syscall.
+    t_applied_tier = tier;
+    return;
+  }
   (void)sched_setaffinity(0, sizeof target, &target);
+  t_applied_tier = tier;
 }
 
 void apply_thread_qos(uint32_t pthread_priority) {
