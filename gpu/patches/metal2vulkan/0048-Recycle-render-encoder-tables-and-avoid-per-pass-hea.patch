@@ -1,0 +1,426 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "google-labs-stitch[bot]"
+ <315546542+google-labs-stitch[bot]@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 09:38:24 +0000
+Subject: [PATCH] Recycle render encoder tables and avoid per-pass heap
+ allocations
+
+Store RenderCommandEncoder's 4-stage argument Tables and push-constant
+scratch Vec on Recorder so they are cleared and reused across render
+passes (and released on cold pool reset alongside Hazards). Replace the
+two temporary Vec allocations in inputs_written() with stack arrays
+bounded by IN_PLACE_COLORS. Store FramebufferKey view IDs inline on the
+stack for up to 8 attachments and defer views/guards Vec allocations and
+Arc::downgrade calls to FramebufferCache misses.
+
+Upstream-Status: Pending
+Signed-off-by: Baran Yilmaz <gereksiz343575@gmail.com>
+
+# Conflicts:
+#	crates/metal2vulkan-runtime/src/render_pass.rs
+
+# Conflicts:
+#	crates/metal2vulkan-runtime/src/render_pass.rs
+---
+ crates/metal2vulkan-runtime/src/command.rs    |  36 ++++++
+ crates/metal2vulkan-runtime/src/record.rs     |  17 ++-
+ .../src/render_encoder.rs                     |  82 +++++++++-----
+ .../metal2vulkan-runtime/src/render_pass.rs   | 104 +++++++++++++-----
+ 4 files changed, 180 insertions(+), 59 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 2264105428cc67bdf82334234e35f8d3346d1af3..7b00450bcf38ca5e8e4a3e47e33c65044776b4cf 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -1506,6 +1506,42 @@ impl Building {
+             .hazards
+     }
+ 
++    /// Takes recycled render encoder argument tables and push scratch from the recorder, or
++    /// allocates fresh ones on first use.
++    pub(crate) fn take_render_scratch(
++        &mut self,
++    ) -> ([crate::render_encoder::Tables; crate::render::TABLES], Vec<u8>) {
++        let Some(recorder) = self.gpu.recorder.as_mut() else {
++            return (
++                std::array::from_fn(|_| crate::render_encoder::Tables::new()),
++                Vec::new(),
++            );
++        };
++        let tables = recorder
++            .render_tables
++            .take()
++            .unwrap_or_else(|| std::array::from_fn(|_| crate::render_encoder::Tables::new()));
++        let push = std::mem::take(&mut recorder.render_push);
++        (tables, push)
++    }
++
++    /// Clears and returns render encoder argument tables and push scratch to the recorder so
++    /// subsequent render encoders reuse the heap allocations.
++    pub(crate) fn return_render_scratch(
++        &mut self,
++        mut tables: [crate::render_encoder::Tables; crate::render::TABLES],
++        mut push: Vec<u8>,
++    ) {
++        for table in &mut tables {
++            table.clear();
++        }
++        push.clear();
++        if let Some(recorder) = self.gpu.recorder.as_mut() {
++            recorder.render_tables = Some(tables);
++            recorder.render_push = push;
++        }
++    }
++
+     /// Owes a barrier before the next command, for `cause`, kept with the first of the causes
+     /// owed in [`Owed`]'s order. The hazard sets start again where it is paid, which orders
+     /// everything before it: the command that pays it reads them first, to count it by what that
+diff --git a/crates/metal2vulkan-runtime/src/record.rs b/crates/metal2vulkan-runtime/src/record.rs
+index 7bb265bc5ead6dfa9485022f737d9b901112b654..92c2c19bf58c6ed852bcff43cb48ac73e623c7c5 100644
+--- a/crates/metal2vulkan-runtime/src/record.rs
++++ b/crates/metal2vulkan-runtime/src/record.rs
+@@ -6,6 +6,8 @@ use crate::device::{lock, Core};
+ use crate::error::Error;
+ use crate::hazard::Hazards;
+ use crate::reaper::{Free, Job};
++use crate::render::TABLES;
++use crate::render_encoder::Tables;
+ use crate::times::{self, Pair};
+ use ash::vk;
+ use std::sync::Mutex;
+@@ -27,6 +29,8 @@ pub(crate) struct Recorder {
+     buffers: Vec<vk::CommandBuffer>,
+     used: usize,
+     pub(crate) hazards: Hazards,
++    pub(crate) render_tables: Option<[Tables; TABLES]>,
++    pub(crate) render_push: Vec<u8>,
+ }
+ 
+ impl Recorder {
+@@ -214,6 +218,8 @@ impl Recorders {
+             buffers: Vec::new(),
+             used: 0,
+             hazards: Hazards::default(),
++            render_tables: None,
++            render_push: Vec::new(),
+         })
+     }
+ 
+@@ -240,8 +246,15 @@ impl Recorders {
+         let reset = unsafe { core.device.reset_command_pool(recorder.pool, flags) };
+         recorder.used = 0;
+         match warm {
+-            true => recorder.hazards.clear(),
+-            false => recorder.hazards = Hazards::default(),
++            true => {
++                recorder.hazards.clear();
++                recorder.render_push.clear();
++            }
++            false => {
++                recorder.hazards = Hazards::default();
++                recorder.render_tables = None;
++                recorder.render_push = Vec::new();
++            }
+         }
+         let mut idle = lock(&self.idle);
+         if reset.is_err() || idle.warm.len() + idle.cold.len() >= IDLE_MAX {
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index f88da6c31ea0a23e2df7c93fcbe833f8001c7cae..712bcbeeb2ba7a09d242d6ba131b786b99aa8528 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -579,7 +579,7 @@ enum Bound {
+ 
+ /// One function's argument tables: their objects borrowed from what the command buffer keeps
+ /// (`crate::kept`).
+-struct Tables {
++pub(crate) struct Tables {
+     buffers: Vec<Bound>,
+     textures: Vec<Option<Lent<Texture>>>,
+     samplers: Vec<Option<Lent<SamplerState>>>,
+@@ -588,7 +588,7 @@ struct Tables {
+ }
+ 
+ impl Tables {
+-    fn new() -> Tables {
++    pub(crate) fn new() -> Tables {
+         Tables {
+             buffers: vec![Bound::Empty; BUFFER_SLOTS as usize],
+             textures: vec![None; TEXTURE_SLOTS as usize],
+@@ -597,6 +597,24 @@ impl Tables {
+         }
+     }
+ 
++    /// An empty placeholder with no heap allocation, used when moving tables back to the recorder.
++    fn empty() -> Tables {
++        Tables {
++            buffers: Vec::new(),
++            textures: Vec::new(),
++            samplers: Vec::new(),
++            copied: 0,
++        }
++    }
++
++    /// Resets every slot while retaining the backing `Vec` allocations for reuse.
++    pub(crate) fn clear(&mut self) {
++        self.buffers.fill(Bound::Empty);
++        self.textures.fill(None);
++        self.samplers.fill(None);
++        self.copied = 0;
++    }
++
+     /// Binds `texture` at `slot`, counting it where it is over a buffer in an image of its own.
+     fn set_texture(&mut self, slot: u32, texture: Option<Lent<Texture>>) {
+         let held = &mut self.textures[slot as usize];
+@@ -1028,12 +1046,13 @@ impl CommandBuffer {
+                     positions: pass.positions.is_some(),
+                     ..Raster::default()
+                 };
++                let (tables, push) = building.take_render_scratch();
+                 Ok(RenderCommandEncoder {
+                     command_buffer: self.clone(),
+                     core,
+                     building: Some(building),
+                     command,
+-                    tables: std::array::from_fn(|_| Tables::new()),
++                    tables,
+                     pipeline: None,
+                     base: None,
+                     words: 0,
+@@ -1087,7 +1106,7 @@ impl CommandBuffer {
+                     inputs_bound: false,
+                     facts: Facts::default(),
+                     declared: Declarations::default(),
+-                    push: Vec::new(),
++                    push,
+                     blocks: Default::default(),
+                     push_filled: false,
+                     dirty_offsets: [0; TABLES],
+@@ -2755,41 +2774,44 @@ impl RenderCommandEncoder {
+             // Binding `c` the view of colour `c` (including second planes below `IN_PLACE_COLORS`)
+             // where the pass renders it as its own input, in the general layout it renders it in;
+             // the others stay unwritten, as no read takes them (a partially bound binding).
+-            let mut infos: Vec<(u32, [vk::DescriptorImageInfo; 1])> = (self.pass.colors.iter())
+-                .take(IN_PLACE_COLORS as usize)
+-                .enumerate()
+-                .filter_map(|(color, t)| {
+-                    let t = t.as_ref().filter(|t| crate::render_pass::own_input(t))?;
+-                    let info = vk::DescriptorImageInfo::default()
+-                        .image_view(t.attachment.view)
+-                        .image_layout(vk::ImageLayout::GENERAL);
+-                    Some((color as u32, [info]))
+-                })
+-                .collect();
++            const MAX_IN_PLACE: usize = IN_PLACE_COLORS as usize;
++            let mut infos = [vk::DescriptorImageInfo::default(); MAX_IN_PLACE];
++            let mut bindings = [0u32; MAX_IN_PLACE];
++            let mut count = 0usize;
++            for (color, t) in self.pass.colors.iter().take(MAX_IN_PLACE).enumerate() {
++                let Some(t) = t.as_ref().filter(|t| crate::render_pass::own_input(t)) else {
++                    continue;
++                };
++                infos[count] = vk::DescriptorImageInfo::default()
++                    .image_view(t.attachment.view)
++                    .image_layout(vk::ImageLayout::GENERAL);
++                bindings[count] = color as u32;
++                count += 1;
++            }
+             let metal = self.pass.colors.len();
+             for (j, t) in self.pass.planes.iter().enumerate() {
+-                if metal + j >= IN_PLACE_COLORS as usize {
++                if metal + j >= MAX_IN_PLACE {
+                     break;
+                 }
+                 if crate::render_pass::own_input(t) {
+-                    let info = vk::DescriptorImageInfo::default()
++                    infos[count] = vk::DescriptorImageInfo::default()
+                         .image_view(t.attachment.view)
+                         .image_layout(vk::ImageLayout::GENERAL);
+-                    infos.push(((metal + j) as u32, [info]));
++                    bindings[count] = (metal + j) as u32;
++                    count += 1;
+                 }
+             }
+-            let writes: Vec<vk::WriteDescriptorSet> = (infos.iter())
+-                .map(|(color, info)| {
+-                    vk::WriteDescriptorSet::default()
+-                        .dst_set(set)
+-                        .dst_binding(*color)
+-                        .descriptor_type(vk::DescriptorType::INPUT_ATTACHMENT)
+-                        .image_info(info)
+-                })
+-                .collect();
++            let mut writes = [vk::WriteDescriptorSet::default(); MAX_IN_PLACE];
++            for i in 0..count {
++                writes[i] = vk::WriteDescriptorSet::default()
++                    .dst_set(set)
++                    .dst_binding(bindings[i])
++                    .descriptor_type(vk::DescriptorType::INPUT_ATTACHMENT)
++                    .image_info(std::slice::from_ref(&infos[i]));
++            }
+             // SAFETY: the set is the command buffer's, which no pending work names; each view is
+             // a colour attachment's of the pass, which the command buffer keeps until it retires.
+-            unsafe { core.device.update_descriptor_sets(&writes, &[]) };
++            unsafe { core.device.update_descriptor_sets(&writes[..count], &[]) };
+             self.inputs = Some(set);
+             self.inputs_bound = false;
+         }
+@@ -5739,6 +5761,10 @@ impl RenderCommandEncoder {
+                 building.owe_pass();
+             }
+         }
++        building.return_render_scratch(
++            std::mem::replace(&mut self.tables, std::array::from_fn(|_| Tables::empty())),
++            std::mem::take(&mut self.push),
++        );
+         self.command_buffer.close_encoder(building);
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 5f40dc8298fe7bfe1268c10bcc74772690587bc7..dde7f4a89a345462bf374148848506e0bbc2e882 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -469,6 +469,35 @@ impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
+     }
+ }
+ 
++/// Inline capacity for [`FramebufferKey`] attachment view IDs: covers common passes (up to 8
++/// attachments including color, depth/stencil, and resolves) with zero heap allocation.
++const INLINE_VIEWS: usize = 8;
++
++/// Attachment view IDs for [`FramebufferKey`], stored inline on the stack for typical passes.
++#[derive(Clone, PartialEq, Eq, Hash)]
++enum ViewIds {
++    Inline { ids: [u64; INLINE_VIEWS], len: u8 },
++    Spill(Vec<u64>),
++}
++
++impl ViewIds {
++    fn from_exact(iter: impl ExactSizeIterator<Item = u64>) -> Self {
++        let len = iter.len();
++        if len <= INLINE_VIEWS {
++            let mut ids = [0u64; INLINE_VIEWS];
++            for (slot, id) in ids.iter_mut().zip(iter) {
++                *slot = id;
++            }
++            ViewIds::Inline {
++                ids,
++                len: len as u8,
++            }
++        } else {
++            ViewIds::Spill(iter.collect())
++        }
++    }
++}
++
+ /// Cache key for a [`Framebuffer`]: the monotonic identity of its render pass [`Object`],
+ /// render area, layer count, and the monotonic identities of each [`AttachmentView`].
+ #[derive(Clone, PartialEq, Eq, Hash)]
+@@ -476,7 +505,7 @@ struct FramebufferKey {
+     pass_id: u64,
+     reach: [u32; 2],
+     layers: u32,
+-    view_ids: Vec<u64>,
++    view_ids: ViewIds,
+ }
+ 
+ /// A cached framebuffer value guarded by `Weak` references to every attachment view it names.
+@@ -954,33 +983,35 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+     if shape.is_resumed() {
+         let _ = resume.set(Arc::clone(&begin));
+     }
+-    let views: Vec<vk::ImageView> = laid.iter().map(|l| l.view).collect();
+-    let cache_key_and_guards = laid
+-        .iter()
+-        .map(|l| l.held.as_ref().map(|h| (h.id(), Arc::downgrade(h))))
+-        .collect::<Option<Vec<_>>>();
+-    let framebuffer = match cache_key_and_guards {
+-        Some(pairs) => {
+-            let (view_ids, guards): (Vec<u64>, Vec<Weak<AttachmentView>>) =
+-                pairs.into_iter().unzip();
+-            let key = FramebufferKey {
+-                pass_id: begin.id,
+-                reach: pass.reach,
+-                layers: pass.layers,
+-                view_ids,
+-            };
+-            let cached = lock(&passes.kept).framebuffers.find(&key);
+-            if let Some(cached) = cached {
+-                cached
+-            } else {
+-                let made = framebuffer(core, &begin, &views, pass)?;
+-                lock(&passes.kept)
+-                    .framebuffers
+-                    .keep(key, Arc::clone(&made), guards);
+-                made
+-            }
++    let cacheable = laid.iter().all(|l| l.held.is_some());
++    let framebuffer = if cacheable {
++        let key = FramebufferKey {
++            pass_id: begin.id,
++            reach: pass.reach,
++            layers: pass.layers,
++            view_ids: ViewIds::from_exact(
++                laid.iter()
++                    .map(|l| l.held.as_ref().expect("checked cacheable").id()),
++            ),
++        };
++        let cached = lock(&passes.kept).framebuffers.find(&key);
++        if let Some(cached) = cached {
++            cached
++        } else {
++            let views: Vec<vk::ImageView> = laid.iter().map(|l| l.view).collect();
++            let made = framebuffer(core, &begin, &views, pass)?;
++            let guards: Vec<Weak<AttachmentView>> = laid
++                .iter()
++                .map(|l| Arc::downgrade(l.held.as_ref().expect("checked cacheable")))
++                .collect();
++            lock(&passes.kept)
++                .framebuffers
++                .keep(key, Arc::clone(&made), guards);
++            made
+         }
+-        None => framebuffer(core, &begin, &views, pass)?,
++    } else {
++        let views: Vec<vk::ImageView> = laid.iter().map(|l| l.view).collect();
++        framebuffer(core, &begin, &views, pass)?
+     };
+     Ok(Begun {
+         held: Arc::new(BegunHeld {
+@@ -1026,7 +1057,7 @@ fn framebuffer(
+ 
+ #[cfg(test)]
+ mod framebuffer_cache_tests {
+-    use super::{lock, FramebufferCache, FramebufferKey};
++    use super::{lock, FramebufferCache, FramebufferKey, ViewIds};
+     use std::sync::Arc;
+ 
+     fn key(pass_id: u64, view_ids: &[u64]) -> FramebufferKey {
+@@ -1034,7 +1065,7 @@ mod framebuffer_cache_tests {
+             pass_id,
+             reach: [1080, 2340],
+             layers: 1,
+-            view_ids: view_ids.to_vec(),
++            view_ids: ViewIds::from_exact(view_ids.iter().copied()),
+         }
+     }
+ 
+@@ -1101,4 +1132,19 @@ mod framebuffer_cache_tests {
+         assert_eq!(cache.find(&key(1, &[2])), None);
+         assert_eq!(cache.find(&key(1, &[3])), Some(3));
+     }
++
++    #[test]
++    fn handles_inline_and_spilled_view_id_keys() {
++        let mut cache: FramebufferCache<u32, ()> = FramebufferCache::new(4);
++        let views: Vec<_> = (0..10).map(|_| Arc::new(())).collect();
++        let guards: Vec<_> = views.iter().map(Arc::downgrade).collect();
++        let inline_key = key(1, &[1, 2, 3, 4]);
++        let spill_key = key(1, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
++        assert!(matches!(inline_key.view_ids, ViewIds::Inline { len: 4, .. }));
++        assert!(matches!(spill_key.view_ids, ViewIds::Spill(_)));
++        cache.keep(inline_key.clone(), 100, guards[..4].to_vec());
++        cache.keep(spill_key.clone(), 200, guards);
++        assert_eq!(cache.find(&inline_key), Some(100));
++        assert_eq!(cache.find(&spill_key), Some(200));
++    }
+ }

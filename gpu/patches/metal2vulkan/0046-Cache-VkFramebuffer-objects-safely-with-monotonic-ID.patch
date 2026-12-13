@@ -1,0 +1,423 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "google-labs-stitch[bot]"
+ <315546542+google-labs-stitch[bot]@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 23:02:06 +0000
+Subject: [PATCH] Cache VkFramebuffer objects safely with monotonic IDs and
+ Weak view guards
+
+On devices without VK_EXT_attachment_feedback_loop_layout (such as Samsung
+Xclipse 940 on Exynos 2400e, Qualcomm Adreno, and ARM Mali), every render
+pass goes through core VkRenderPass + VkFramebuffer. Previously,
+render_pass::begun() called vkCreateFramebuffer on every render pass and
+destroyed it via the reaper on command-buffer retirement, causing up to
+~758 vkCreateFramebuffer/vkDestroyFramebuffer pairs per second in
+backboardd.
+
+Cache VkFramebuffer objects in RenderPasses (bounded LRU of 256 entries)
+keyed by monotonic render pass Object ID, render area, layer count, and
+monotonic AttachmentView IDs, guarded by Weak<AttachmentView> handles.
+Because monotonic IDs are never reused within a process and every cached
+entry checks that all Weak<AttachmentView> guards are still alive before
+reuse (and purges dead entries before LRU eviction), a cached framebuffer
+can never alias a destroyed or recycled VkImageView or VkRenderPass handle.
+Passes using stand-in or unheld resolve views bypass the cache.
+
+Upstream-Status: Pending
+Signed-off-by: google-labs-stitch[bot] <315546542+google-labs-stitch[bot]@users.noreply.github.com>
+Signed-off-by: Baran Yilmaz <gereksiz343575@gmail.com>
+---
+ .../metal2vulkan-runtime/src/render_pass.rs   | 227 +++++++++++++++++-
+ crates/metal2vulkan-runtime/src/texture.rs    |  15 ++
+ 2 files changed, 234 insertions(+), 8 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 782de821b5c88be61be5ce4e9131516d40aee3fe..5f40dc8298fe7bfe1268c10bcc74772690587bc7 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -54,15 +54,24 @@ use crate::device::{lock, Core};
+ use crate::error::Error;
+ use crate::pass::{Pass, Target};
+ use crate::reaper::{Free, Job};
++use crate::texture::AttachmentView;
+ use ash::vk;
+ use metal2vulkan::pipeline::IN_PLACE_COLORS;
+ use std::collections::HashMap;
+ use std::hash::Hash;
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex, OnceLock, Weak};
+ 
+ /// The most render pass objects the device keeps for its recent passes.
+ pub(crate) const KEPT: usize = 64;
+ 
++/// The most framebuffers the device keeps for its recent passes.
++const KEPT_FRAMEBUFFERS: usize = 256;
++
++/// Monotonic identity for [`Object`], never reused within a process so cached framebuffers
++/// keyed by render pass ID can never alias a destroyed `VkRenderPass` handle.
++static NEXT_PASS_ID: AtomicU64 = AtomicU64::new(1);
++
+ /// The attachments' formats and samples of a pass, which a render pipeline knows: what a render
+ /// pass object it is made against holds, and what Vulkan's render pass compatibility compares.
+ #[derive(Clone, PartialEq, Eq, Hash)]
+@@ -366,6 +375,7 @@ impl Shape {
+             .map_err(Error::vulkan("vkCreateRenderPass2"))?;
+         core.counters.rise(Gauge::RenderPasses);
+         Ok(Arc::new(Object {
++            id: NEXT_PASS_ID.fetch_add(1, Ordering::Relaxed),
+             core: Arc::clone(core),
+             pass,
+             subpass: active,
+@@ -377,6 +387,7 @@ impl Shape {
+ /// or the device's list holds it: after the pipelines made against it, whose frees its holder gave
+ /// the reaper first.
+ pub(crate) struct Object {
++    id: u64,
+     core: Arc<Core>,
+     pass: vk::RenderPass,
+     subpass: u32,
+@@ -458,9 +469,95 @@ impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
+     }
+ }
+ 
+-/// The render pass objects a device without the feedback loop keeps for its recent passes.
++/// Cache key for a [`Framebuffer`]: the monotonic identity of its render pass [`Object`],
++/// render area, layer count, and the monotonic identities of each [`AttachmentView`].
++#[derive(Clone, PartialEq, Eq, Hash)]
++struct FramebufferKey {
++    pass_id: u64,
++    reach: [u32; 2],
++    layers: u32,
++    view_ids: Vec<u64>,
++}
++
++/// A cached framebuffer value guarded by `Weak` references to every attachment view it names.
++/// Once any view is dropped (texture destroyed or attachment view evicted), the entry is dead
++/// and is discarded rather than reused.
++struct GuardedEntry<V, G> {
++    value: V,
++    guards: Vec<Weak<G>>,
++    used: u64,
++}
++
++impl<V, G> GuardedEntry<V, G> {
++    fn alive(&self) -> bool {
++        self.guards.iter().all(|g| g.strong_count() > 0)
++    }
++}
++
++/// Bounded LRU cache of framebuffers keyed by [`FramebufferKey`] with weak liveness guards.
++struct FramebufferCache<V, G> {
++    entries: HashMap<FramebufferKey, GuardedEntry<V, G>>,
++    uses: u64,
++    cap: usize,
++}
++
++impl<V: Clone, G> FramebufferCache<V, G> {
++    fn new(cap: usize) -> Self {
++        FramebufferCache {
++            entries: HashMap::new(),
++            uses: 0,
++            cap,
++        }
++    }
++
++    fn find(&mut self, key: &FramebufferKey) -> Option<V> {
++        let alive = self.entries.get(key).map(GuardedEntry::alive)?;
++        if !alive {
++            self.entries.remove(key);
++            return None;
++        }
++        self.uses += 1;
++        let uses = self.uses;
++        let entry = self.entries.get_mut(key)?;
++        entry.used = uses;
++        Some(entry.value.clone())
++    }
++
++    fn keep(&mut self, key: FramebufferKey, value: V, guards: Vec<Weak<G>>) {
++        if self.entries.len() >= self.cap && !self.entries.contains_key(&key) {
++            self.entries.retain(|_, entry| entry.alive());
++            if self.entries.len() >= self.cap {
++                let least = self
++                    .entries
++                    .iter()
++                    .min_by_key(|(_, entry)| entry.used)
++                    .map(|(k, _)| k.clone());
++                if let Some(least) = least {
++                    self.entries.remove(&least);
++                }
++            }
++        }
++        self.uses += 1;
++        self.entries.insert(
++            key,
++            GuardedEntry {
++                value,
++                guards,
++                used: self.uses,
++            },
++        );
++    }
++
++    fn clear(&mut self) {
++        self.entries.clear();
++    }
++}
++
++/// The render pass objects and framebuffers a device without the feedback loop keeps for its
++/// recent passes.
+ struct Keeps {
+     passes: Kept<Shape, Arc<Object>>,
++    framebuffers: FramebufferCache<Arc<Framebuffer>, AttachmentView>,
+ }
+ 
+ impl Keeps {
+@@ -500,6 +597,7 @@ impl RenderPasses {
+             compat: Mutex::new(Vec::new()),
+             kept: Mutex::new(Keeps {
+                 passes: Kept::new(),
++                framebuffers: FramebufferCache::new(KEPT_FRAMEBUFFERS),
+             }),
+         }
+     }
+@@ -535,7 +633,10 @@ impl RenderPasses {
+     /// Forgets every render pass object the device keeps: at its teardown, as each holds the
+     /// core.
+     pub(crate) fn clear(&self) {
+-        lock(&self.kept).passes.clear();
++        let mut kept = lock(&self.kept);
++        kept.framebuffers.clear();
++        kept.passes.clear();
++        drop(kept);
+         lock(&self.compat).clear();
+     }
+ }
+@@ -699,11 +800,12 @@ fn stencil_clear(t: &Target) -> u32 {
+     unsafe { t.clear.depth_stencil.stencil }
+ }
+ 
+-/// One attachment of a pass as its render pass object takes it: its description, its view and
+-/// its clear value.
++/// One attachment of a pass as its render pass object takes it: its description, its view,
++/// its optional [`AttachmentView`] handle (for framebuffer caching), and its clear value.
+ struct Laid {
+     described: Described,
+     view: vk::ImageView,
++    held: Option<Arc<AttachmentView>>,
+     clear: vk::ClearValue,
+ }
+ 
+@@ -720,11 +822,13 @@ fn color(t: &Target) -> Laid {
+                 vk::ImageLayout::ATTACHMENT_OPTIMAL,
+             ),
+             view: s.view,
++            held: None,
+             clear: t.clear,
+         },
+         None => Laid {
+             described: Described::color(a.format, a.samples, ops, t.layout),
+             view: a.view,
++            held: a.held.clone(),
+             clear: t.clear,
+         },
+     }
+@@ -785,6 +889,7 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+                     layout: t.layout,
+                 },
+                 view: a.view,
++                held: a.held.clone(),
+                 clear,
+             }))
+         }
+@@ -796,9 +901,9 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+     );
+     let mut resolve = |r: &crate::pass::Resolve| {
+         let a = &r.attachment;
+-        let (view, layout) = match &r.stand_in {
+-            Some(s) => (s.view, vk::ImageLayout::ATTACHMENT_OPTIMAL),
+-            None => (a.view, r.layout),
++        let (view, held, layout) = match &r.stand_in {
++            Some(s) => (s.view, None, vk::ImageLayout::ATTACHMENT_OPTIMAL),
++            None => (a.view, a.held.clone(), r.layout),
+         };
+         let mut described = Described::color(a.format, a.samples, resolve_ops, layout);
+         if a.aspects != vk::ImageAspectFlags::COLOR {
+@@ -807,6 +912,7 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+         push(Laid {
+             described,
+             view,
++            held,
+             clear: vk::ClearValue::default(),
+         })
+     };
+@@ -849,7 +955,33 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+         let _ = resume.set(Arc::clone(&begin));
+     }
+     let views: Vec<vk::ImageView> = laid.iter().map(|l| l.view).collect();
+-    let framebuffer = framebuffer(core, &begin, &views, pass)?;
++    let cache_key_and_guards = laid
++        .iter()
++        .map(|l| l.held.as_ref().map(|h| (h.id(), Arc::downgrade(h))))
++        .collect::<Option<Vec<_>>>();
++    let framebuffer = match cache_key_and_guards {
++        Some(pairs) => {
++            let (view_ids, guards): (Vec<u64>, Vec<Weak<AttachmentView>>) =
++                pairs.into_iter().unzip();
++            let key = FramebufferKey {
++                pass_id: begin.id,
++                reach: pass.reach,
++                layers: pass.layers,
++                view_ids,
++            };
++            let cached = lock(&passes.kept).framebuffers.find(&key);
++            if let Some(cached) = cached {
++                cached
++            } else {
++                let made = framebuffer(core, &begin, &views, pass)?;
++                lock(&passes.kept)
++                    .framebuffers
++                    .keep(key, Arc::clone(&made), guards);
++                made
++            }
++        }
++        None => framebuffer(core, &begin, &views, pass)?,
++    };
+     Ok(Begun {
+         held: Arc::new(BegunHeld {
+             begin,
+@@ -891,3 +1023,82 @@ fn framebuffer(
+         _pass: Arc::clone(pass),
+     }))
+ }
++
++#[cfg(test)]
++mod framebuffer_cache_tests {
++    use super::{lock, FramebufferCache, FramebufferKey};
++    use std::sync::Arc;
++
++    fn key(pass_id: u64, view_ids: &[u64]) -> FramebufferKey {
++        FramebufferKey {
++            pass_id,
++            reach: [1080, 2340],
++            layers: 1,
++            view_ids: view_ids.to_vec(),
++        }
++    }
++
++    #[test]
++    fn lookup_miss_drops_guard_before_insert_and_hits_on_reuse() {
++        use std::sync::Mutex;
++        let cache: Mutex<FramebufferCache<u32, ()>> = Mutex::new(FramebufferCache::new(4));
++        let view = Arc::new(());
++        let k = key(1, &[10]);
++        let first = lock(&cache).find(&k);
++        let val = if let Some(cached) = first {
++            cached
++        } else {
++            let made = 77;
++            lock(&cache).keep(k.clone(), made, vec![Arc::downgrade(&view)]);
++            made
++        };
++        assert_eq!(val, 77);
++        let second = lock(&cache).find(&k);
++        assert_eq!(second, Some(77));
++    }
++
++    #[test]
++    fn reuses_live_entry_and_invalidates_dropped_view() {
++        let mut cache: FramebufferCache<u32, ()> = FramebufferCache::new(4);
++        let view = Arc::new(());
++        let k = key(1, &[10]);
++        cache.keep(k.clone(), 42, vec![Arc::downgrade(&view)]);
++        assert_eq!(cache.find(&k), Some(42));
++        drop(view);
++        assert_eq!(cache.find(&k), None);
++        assert!(cache.entries.is_empty());
++    }
++
++    #[test]
++    fn purges_dead_entries_before_lru_eviction() {
++        let mut cache: FramebufferCache<u32, ()> = FramebufferCache::new(2);
++        let dead = Arc::new(());
++        let live1 = Arc::new(());
++        let live2 = Arc::new(());
++        cache.keep(key(1, &[1]), 1, vec![Arc::downgrade(&dead)]);
++        cache.keep(key(1, &[2]), 2, vec![Arc::downgrade(&live1)]);
++        // Touch the first entry so it is newer than live1, then drop its guard.
++        assert_eq!(cache.find(&key(1, &[1])), Some(1));
++        drop(dead);
++        // Inserting live2 must purge the dead entry instead of evicting live1.
++        cache.keep(key(1, &[3]), 3, vec![Arc::downgrade(&live2)]);
++        assert_eq!(cache.find(&key(1, &[2])), Some(2));
++        assert_eq!(cache.find(&key(1, &[3])), Some(3));
++        assert_eq!(cache.entries.len(), 2);
++    }
++
++    #[test]
++    fn evicts_least_recently_used_when_all_live() {
++        let mut cache: FramebufferCache<u32, ()> = FramebufferCache::new(2);
++        let v1 = Arc::new(());
++        let v2 = Arc::new(());
++        let v3 = Arc::new(());
++        cache.keep(key(1, &[1]), 1, vec![Arc::downgrade(&v1)]);
++        cache.keep(key(1, &[2]), 2, vec![Arc::downgrade(&v2)]);
++        assert_eq!(cache.find(&key(1, &[1])), Some(1));
++        cache.keep(key(1, &[3]), 3, vec![Arc::downgrade(&v3)]);
++        assert_eq!(cache.find(&key(1, &[1])), Some(1));
++        assert_eq!(cache.find(&key(1, &[2])), None);
++        assert_eq!(cache.find(&key(1, &[3])), Some(3));
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 012f66fa7447d233dd64c376317be9bf3a60f136..9565c501c348230f4d480107e91d7f1458d88ab7 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -405,12 +405,18 @@ impl ShadowView {
+     }
+ }
+ 
++/// Monotonic identity for [`AttachmentView`], never reused within a process so cached
++/// `VkFramebuffer` entries keyed by view IDs can never alias a destroyed `VkImageView` handle.
++static NEXT_ATTACHMENT_VIEW_ID: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(1);
++
+ /// An image view of one level and layers of a texture's image, for render passes: its texture's
+ /// list holds it ([`AttachmentViews`]), and so does each command buffer not yet retired whose pass
+ /// rendered into it, from that pass's begin (`crate::kept::ByKind::attachment_views`). A hold is
+ /// taken only under the list's lock, so a view the lock finds with the list's count alone is idle,
+ /// and stays idle while the lock is held.
+ pub(crate) struct AttachmentView {
++    id: u64,
+     level: u32,
+     /// Its first layer: a slice, or a 3D image's depth plane.
+     layer: u32,
+@@ -420,6 +426,13 @@ pub(crate) struct AttachmentView {
+     view: vk::ImageView,
+ }
+ 
++impl AttachmentView {
++    /// Monotonic identity of this attachment view.
++    pub(crate) fn id(&self) -> u64 {
++        self.id
++    }
++}
++
+ impl crate::kept::Handle for Arc<AttachmentView> {
+     /// The view itself.
+     type Kept = Arc<AttachmentView>;
+@@ -7636,6 +7649,7 @@ pub(crate) trait TextureObject {
+                 }?;
+                 core.counters.rise(Gauge::AttachmentViews);
+                 let held = Arc::new(AttachmentView {
++                    id: NEXT_ATTACHMENT_VIEW_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                     level: level_in_image,
+                     layer: first,
+                     layers,
+@@ -7723,6 +7737,7 @@ pub(crate) trait TextureObject {
+                 }?;
+                 core.counters.rise(Gauge::AttachmentViews);
+                 let held = Arc::new(AttachmentView {
++                    id: NEXT_ATTACHMENT_VIEW_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                     level,
+                     layer,
+                     layers,
