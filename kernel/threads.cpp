@@ -303,6 +303,7 @@ bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r) {
 }
 
 void restart(trap::Ctx& c, const GuestRegs& r) {
+  proc::apply_thread_tier(cpu_sched_wq_upcall_qos_tier(static_cast<uint32_t>(r.x[4])));
   auto& m = c.uc->uc_mcontext;
   for (int i = 0; i < 31; ++i) m.regs[i] = 0;
   for (int i = 0; i < 8; ++i) m.regs[i] = r.x[i];
@@ -331,7 +332,6 @@ void park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
       park_until_request(w);
       if (wq_regs(*w, w->req.upcall_flags, true, &r)) break;
     }
-    proc::apply_thread_tier(cpu_sched_wq_upcall_qos_tier(w->req.upcall_flags));
     restart(c, r);
     return;
   }
@@ -348,7 +348,6 @@ void park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
     park_until_request(w);
     if (wq_regs(*w, w->req.upcall_flags, true, &r)) break;
   }
-  proc::apply_thread_tier(cpu_sched_wq_upcall_qos_tier(w->req.upcall_flags));
   restart(c, r);
 }
 

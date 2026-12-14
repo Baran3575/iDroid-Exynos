@@ -386,6 +386,8 @@ void test_exynos_2500_2600_and_qos() {
     check(default_restricted == 0 && CPU_COUNT(&default_child_out) == 10 &&
               CPU_ISSET(4, &default_child_out) && CPU_ISSET(0, &default_child_out),
           "E-core parent creating default-tier child restores full process base mask");
+    check(cpu_sched_wq_upcall_qos_tier(0x00484004u) == kCpuSchedDefault,
+          "immediate workloop/kevent redelivery with default QoS (4) resets prior self-QoS");
   }
 }
 
