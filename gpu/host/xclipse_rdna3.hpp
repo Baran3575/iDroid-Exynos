@@ -89,17 +89,23 @@ inline void probe_sgpu_devfreq(Info& info) {
 
 // Lowers process nice within the caller's RLIMIT_NICE allowance so unprivileged Android builds
 // never hit EACCES or permanently trap threads at a higher nice value.
-inline void tune_process_nice(int target_nice) {
+inline int clamp_nice(int target_nice) {
   struct rlimit rl {};
   int min_allowed = 0;
   if (getrlimit(RLIMIT_NICE, &rl) == 0 && rl.rlim_cur > 0 && rl.rlim_cur <= 40) {
     min_allowed = 20 - static_cast<int>(rl.rlim_cur);
   }
-  int clamped = target_nice < min_allowed ? min_allowed : target_nice;
+  return target_nice < min_allowed ? min_allowed : target_nice;
+}
+
+inline void tune_process_nice(int target_nice) {
+  int clamped = clamp_nice(target_nice);
   if (clamped < 0) (void)setpriority(PRIO_PROCESS, 0, clamped);
 }
 
 }  // namespace detail
+
+inline int clamp_nice(int target_nice) { return detail::clamp_nice(target_nice); }
 
 template <typename LogFn>
 inline Info init(LogFn say) {

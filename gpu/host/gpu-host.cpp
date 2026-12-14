@@ -364,22 +364,24 @@ struct GpuPerf {
     }
   }
 
-  // Whether the thread took the whole placement: a process Android has restricted to another
-  // CPU set can refuse the affinity, and a refusal is retried by the next scan.
+  // Whether the thread took the whole placement: clamp nice to RLIMIT_NICE so unprivileged
+  // Android processes do not fail with EACCES and re-scan /proc/self/task on every tick.
   bool boost_tid(int32_t tid, int nice_val, bool pin_p) {
-    bool placed = setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice_val) == 0;
+    const int clamped = xclipse_rdna3::clamp_nice(nice_val);
+    bool nice_ok = true;
+    if (clamped < 0 || nice_val >= 0) {
+      nice_ok = setpriority(PRIO_PROCESS, static_cast<id_t>(tid), clamped) == 0;
+    }
     if (pin_p && has_p_cores)
-      placed = sched_setaffinity(tid, sizeof p_mask, &p_mask) == 0 && placed;
-    return placed;
+      return sched_setaffinity(tid, sizeof p_mask, &p_mask) == 0;
+    return nice_ok;
   }
 
   // Each thread of this process whose work is a frame's: its window draw, its submissions and
-  // their completions, its service thread and its display relay. Never "reims-vgpu.grap": Linux
-  // truncates a thread's comm to 15 bytes, so the background shader compile pool
-  // ("reims-vgpu.graphics-compile-0..3") shares that prefix and is no part of a frame.
-  // QueueCreate bursts call this often: a full scan waits 500 ms after the last (the first
-  // always scans), and a thread it has placed is not placed again unless its TID now names
-  // another thread.
+  // their completions, its service thread and its display relay. Also pin the background shader
+  // compile pool ("reims-vgpu.grap", truncated from "reims-vgpu.graphics-compile-*") to P-cores
+  // at nice 0 so first-frame UI shader compiles do not stall on E-cores while keeping frame
+  // threads ahead via priority.
   void apply_placement() {
     std::lock_guard<std::mutex> hold(lock);
     const auto now = std::chrono::steady_clock::now();
@@ -400,12 +402,15 @@ struct GpuPerf {
         ssize_t n = read(fd, comm, sizeof comm - 1);
         close(fd);
         if (n <= 0) continue;
-        if (strncmp(comm, "reims-vgpu.wind", 15) == 0 || strncmp(comm, "m2v-submit", 10) == 0 ||
+        const bool is_frame =
+            strncmp(comm, "reims-vgpu.wind", 15) == 0 || strncmp(comm, "m2v-submit", 10) == 0 ||
             strncmp(comm, "m2v-complete", 12) == 0 || strncmp(comm, "gpu-service", 11) == 0 ||
-            strncmp(comm, "display-link", 12) == 0) {
+            strncmp(comm, "display-link", 12) == 0;
+        const bool is_compile = strncmp(comm, "reims-vgpu.grap", 15) == 0;
+        if (is_frame || is_compile) {
           auto it = boosted_.find(tid);
           if (it != boosted_.end() && it->second == comm) continue;
-          if (boost_tid(tid, -8, true)) boosted_[tid] = comm;
+          if (boost_tid(tid, is_frame ? -8 : 0, true)) boosted_[tid] = comm;
         }
       }
       closedir(d);
@@ -3092,11 +3097,17 @@ class Host {
       say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
           (unsigned long long)presents_not_drawn_.load());
     hold.unlock();
-    if (drawn && since_ns && period_ns && g_frame_hint) {
+    perf_.apply_placement();
+    if (since_ns && period_ns && g_frame_hint) {
       struct timespec ts;
       clock_gettime(CLOCK_MONOTONIC, &ts);
       const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
-      if (now > since_ns) frame_hint_.report(static_cast<int64_t>(now - since_ns), static_cast<int64_t>(period_ns));
+      if (now > since_ns) {
+        const int64_t dur = static_cast<int64_t>(now - since_ns);
+        // Also report timed-out UI frames (capped below 1 s) so ADPF boosts clocks on stalls.
+        const int64_t reported = drawn ? dur : std::min<int64_t>(dur, 500000000LL);
+        frame_hint_.report(reported, static_cast<int64_t>(period_ns));
+      }
     }
     return kIOReturnSuccess;
   }
