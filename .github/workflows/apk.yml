@@ -25,7 +25,7 @@ on:
 # the one whose kept builds (the caches below) every pull request reads, and ended early it keeps
 # none, so each pull request would build Turnip and the Metal bundle for itself.
 concurrency:
-  group: apk-${{ github.ref }}
+  group: apk-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -205,17 +205,23 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "schedule" ]; then
             TAG=nightly
-            if gh api "repos/$GH_REPO/git/refs/tags/$TAG" >/dev/null 2>&1; then
-              gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$TAG" -f sha="$GITHUB_SHA" -F force=true >/dev/null
-            else
-              gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" >/dev/null
-            fi
             TITLE="iDroid Nightly ($(date -u +%Y-%m-%d) ${GITHUB_SHA::7})"
             NOTES="Automated nightly build from \`${GITHUB_SHA}\` at $(date -u +%Y-%m-%dT%H:%M:%SZ)."
             if gh release view "$TAG" >/dev/null 2>&1; then
-              gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" --prerelease --latest=false
+              # Upload assets before moving the tag or advertising the new SHA in title/notes.
               gh release upload "$TAG" out/* --clobber
+              if gh api "repos/$GH_REPO/git/refs/tags/$TAG" >/dev/null 2>&1; then
+                gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$TAG" -f sha="$GITHUB_SHA" -F force=true >/dev/null
+              else
+                gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" >/dev/null
+              fi
+              gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" --prerelease --latest=false
             else
+              if gh api "repos/$GH_REPO/git/refs/tags/$TAG" >/dev/null 2>&1; then
+                gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$TAG" -f sha="$GITHUB_SHA" -F force=true >/dev/null
+              else
+                gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" >/dev/null
+              fi
               gh release create "$TAG" out/* --title "$TITLE" --notes "$NOTES" --prerelease --latest=false --verify-tag
             fi
           else
