@@ -154,41 +154,38 @@ inline CpuTopology probe_at(const char* sys_cpu_root, int fallback_ncpu) {
     closedir(d);
   }
 
-  // 2. Fallback to per-CPU cpu_capacity when cpufreq policies are unreadable.
-  bool any_scored = false;
+  // 2. Require complete cpufreq coverage of all configured CPUs; if partial or missing, retry
+  // all CPUs using cpu_capacity as a consistent scoring source.
+  int scored_count = 0;
   for (int i = 0; i < ncpu; ++i) {
-    if (score[i] > 0) {
-      any_scored = true;
-      break;
-    }
+    if (present[i] && score[i] > 0) ++scored_count;
   }
-  if (!any_scored) {
+  if (scored_count < ncpu) {
+    memset(score, 0, sizeof score);
+    memset(present, 0, sizeof present);
+    scored_count = 0;
     for (int i = 0; i < ncpu; ++i) {
       snprintf(path, sizeof path, "%s/cpu%d/cpu_capacity", sys_cpu_root, i);
       int64_t cap = detail::read_int64(path, -1);
       if (cap > 0) {
         present[i] = true;
         score[i] = cap;
-        any_scored = true;
+        ++scored_count;
       }
     }
   }
 
-  if (any_scored) {
+  if (scored_count == ncpu) {
     int64_t min_score = -1;
     int64_t max_score = -1;
-    int scored_count = 0;
     for (int i = 0; i < ncpu; ++i) {
-      if (!present[i] || score[i] <= 0) continue;
       if (min_score < 0 || score[i] < min_score) min_score = score[i];
       if (max_score < 0 || score[i] > max_score) max_score = score[i];
-      ++scored_count;
     }
-    if (scored_count > 0 && min_score < max_score) {
+    if (min_score < max_score) {
       int p0 = 0;
       int p1 = 0;
       for (int i = 0; i < ncpu; ++i) {
-        if (!present[i] || score[i] <= 0) continue;
         if (score[i] > min_score)
           ++p0;
         else

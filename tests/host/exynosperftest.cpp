@@ -123,12 +123,52 @@ void test_homogeneous_and_missing_fallback() {
   assert(missing.perf1_cpus == 0);
 }
 
+void test_partial_policy_coverage() {
+  // 8-core 4+3+1 where middle policy is unreadable: must retry cpu_capacity for all 8 CPUs
+  // rather than dropping the middle 3 CPUs (5 != 8).
+  std::string root = make_temp_dir();
+  write_text(root + "/cpufreq/policy0/cpuinfo_max_freq", "1800000\n");
+  write_text(root + "/cpufreq/policy0/related_cpus", "0 1 2 3\n");
+  write_text(root + "/cpufreq/policy7/cpuinfo_max_freq", "3000000\n");
+  write_text(root + "/cpufreq/policy7/related_cpus", "7\n");
+  for (int i = 0; i < 4; ++i)
+    write_text(root + "/cpu" + std::to_string(i) + "/cpu_capacity", "350\n");
+  for (int i = 4; i < 7; ++i)
+    write_text(root + "/cpu" + std::to_string(i) + "/cpu_capacity", "750\n");
+  write_text(root + "/cpu7/cpu_capacity", "1024\n");
+
+  auto with_cap = exynos_perf::probe_at(root.c_str(), 8);
+  assert(with_cap.total_cpus == 8);
+  assert(with_cap.nperflevels == 2);
+  assert(with_cap.perf0_cpus == 4);
+  assert(with_cap.perf1_cpus == 4);
+  assert(with_cap.perf0_cpus + with_cap.perf1_cpus == with_cap.total_cpus);
+  rm_rf(root);
+
+  // Partial cpufreq AND incomplete cpu_capacity: must retain single-level fallback with all 8 CPUs.
+  std::string partial = make_temp_dir();
+  write_text(partial + "/cpufreq/policy0/cpuinfo_max_freq", "1800000\n");
+  write_text(partial + "/cpufreq/policy0/related_cpus", "0 1 2 3\n");
+  write_text(partial + "/cpufreq/policy7/cpuinfo_max_freq", "3000000\n");
+  write_text(partial + "/cpufreq/policy7/related_cpus", "7\n");
+  write_text(partial + "/cpu0/cpu_capacity", "350\n");
+  write_text(partial + "/cpu7/cpu_capacity", "1024\n");
+
+  auto fallback = exynos_perf::probe_at(partial.c_str(), 8);
+  assert(fallback.total_cpus == 8);
+  assert(fallback.nperflevels == 1);
+  assert(fallback.perf0_cpus == 8);
+  assert(fallback.perf1_cpus == 0);
+  rm_rf(partial);
+}
+
 }  // namespace
 
 int main() {
   test_exynos_2400_four_clusters();
   test_capacity_fallback();
   test_homogeneous_and_missing_fallback();
+  test_partial_policy_coverage();
   printf("exynosperftest: ok\n");
   return 0;
 }
