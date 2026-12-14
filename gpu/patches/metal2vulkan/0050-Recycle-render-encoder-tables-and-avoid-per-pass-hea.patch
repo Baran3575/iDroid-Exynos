@@ -277,7 +277,7 @@ index 51cf82a9db207fb1e28c538962f583b220733163..9d58333ee2c69a5c1813ad57c9fc93fc
      }
  }
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index c53ce07e46a237e2720e13e131c6527f7deee9a7..81d04530037ddd1f9d88c1e59f597eea2d300804 100644
+index 575ec502b8605b75776951f62d47746dd4f8f42e..68cd4f09e735ed4fd1a0d9222356112d1893beec 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
 @@ -481,6 +481,35 @@ impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
@@ -325,7 +325,7 @@ index c53ce07e46a237e2720e13e131c6527f7deee9a7..81d04530037ddd1f9d88c1e59f597eea
  }
  
  /// A cached framebuffer value guarded by `Weak` references to every attachment view it names.
-@@ -1088,33 +1117,35 @@ pub(crate) fn begun(
+@@ -1089,33 +1118,35 @@ pub(crate) fn begun(
          None
      };
      drop(kept);
@@ -387,7 +387,7 @@ index c53ce07e46a237e2720e13e131c6527f7deee9a7..81d04530037ddd1f9d88c1e59f597eea
      };
      Ok(Begun {
          held: Arc::new(BegunHeld {
-@@ -1161,7 +1192,7 @@ fn framebuffer(
+@@ -1162,7 +1193,7 @@ fn framebuffer(
  
  #[cfg(test)]
  mod framebuffer_cache_tests {
@@ -396,7 +396,7 @@ index c53ce07e46a237e2720e13e131c6527f7deee9a7..81d04530037ddd1f9d88c1e59f597eea
      use std::sync::Arc;
  
      fn key(pass_id: u64, view_ids: &[u64]) -> FramebufferKey {
-@@ -1169,7 +1200,7 @@ mod framebuffer_cache_tests {
+@@ -1170,7 +1201,7 @@ mod framebuffer_cache_tests {
              pass_id,
              reach: [1080, 2340],
              layers: 1,
@@ -405,7 +405,7 @@ index c53ce07e46a237e2720e13e131c6527f7deee9a7..81d04530037ddd1f9d88c1e59f597eea
          }
      }
  
-@@ -1236,4 +1267,19 @@ mod framebuffer_cache_tests {
+@@ -1237,4 +1268,19 @@ mod framebuffer_cache_tests {
          assert_eq!(cache.find(&key(1, &[2])), None);
          assert_eq!(cache.find(&key(1, &[3])), Some(3));
      }

@@ -32,7 +32,7 @@ Signed-off-by: Baran Yilmaz <gereksiz343575@gmail.com>
  3 files changed, 254 insertions(+), 13 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index d472e987751a5658cb51f599ef863e7367339821..c53ce07e46a237e2720e13e131c6527f7deee9a7 100644
+index 248216d02d24c516b87bbd413cef3c5788813d22..575ec502b8605b75776951f62d47746dd4f8f42e 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
 @@ -54,15 +54,24 @@ use crate::device::{lock, Core};
@@ -251,7 +251,7 @@ index d472e987751a5658cb51f599ef863e7367339821..c53ce07e46a237e2720e13e131c6527f
              clear: vk::ClearValue::default(),
          })
      };
-@@ -983,7 +1089,33 @@ pub(crate) fn begun(
+@@ -984,7 +1090,33 @@ pub(crate) fn begun(
      };
      drop(kept);
      let views: Vec<vk::ImageView> = laid.iter().map(|l| l.view).collect();
@@ -286,7 +286,7 @@ index d472e987751a5658cb51f599ef863e7367339821..c53ce07e46a237e2720e13e131c6527f
      Ok(Begun {
          held: Arc::new(BegunHeld {
              begin,
-@@ -1026,3 +1158,82 @@ fn framebuffer(
+@@ -1027,3 +1159,82 @@ fn framebuffer(
          _pass: Arc::clone(pass),
      }))
  }
