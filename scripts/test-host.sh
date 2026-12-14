@@ -159,6 +159,10 @@ if [ "$TARGET" = local ] && [ ! -x build/host/shareabletest ]; then
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/shareabletest.cpp kernel/vm.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/shareabletest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/exynosperftest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/exynosperftest.cpp -o build/host/exynosperftest
+fi
 # Exercise the native Linux workqueue and its guest upcall, with no firmware.
 if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then
   sources=
