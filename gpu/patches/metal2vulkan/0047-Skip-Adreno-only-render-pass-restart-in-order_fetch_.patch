@@ -18,10 +18,10 @@ Signed-off-by: Baran Yilmaz <gereksiz343575@gmail.com>
  1 file changed, 28 insertions(+), 2 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 11ca5bb404f716f35772e87563b4590dfe3a68f2..f88da6c31ea0a23e2df7c93fcbe833f8001c7cae 100644
+index 94aa9256631db859b9197b47e93cc84a4e8e5c91..51cf82a9db207fb1e28c538962f583b220733163 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -2840,9 +2840,18 @@ impl RenderCommandEncoder {
+@@ -2889,9 +2889,18 @@ impl RenderCommandEncoder {
          building.count(Metric::AttachmentInPlaceReads);
      }
  
@@ -42,7 +42,7 @@ index 11ca5bb404f716f35772e87563b4590dfe3a68f2..f88da6c31ea0a23e2df7c93fcbe833f8
          if self.drew {
              self.shadowed.iter_mut().for_each(Shadowed::barrier);
          }
-@@ -6254,3 +6263,20 @@ pub(crate) fn viewport_pixels(v: &Viewport, extent: [u32; 2]) -> [[u32; 2]; 2] {
+@@ -6360,3 +6369,20 @@ pub(crate) fn viewport_pixels(v: &Viewport, extent: [u32; 2]) -> [[u32; 2]; 2] {
          axis(v.origin_y, v.height, extent[1]),
      ]
  }

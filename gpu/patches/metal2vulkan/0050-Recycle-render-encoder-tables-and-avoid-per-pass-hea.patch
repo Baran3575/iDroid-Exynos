@@ -29,10 +29,10 @@ Signed-off-by: Baran Yilmaz <gereksiz343575@gmail.com>
  4 files changed, 180 insertions(+), 59 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 2264105428cc67bdf82334234e35f8d3346d1af3..7b00450bcf38ca5e8e4a3e47e33c65044776b4cf 100644
+index efed333915904edb19c91e3dd50bf3b9b8b34df8..8e8959c0832066d0c0aea8b1beb428285e0e7f14 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -1506,6 +1506,42 @@ impl Building {
+@@ -1557,6 +1557,42 @@ impl Building {
              .hazards
      }
  
@@ -76,7 +76,7 @@ index 2264105428cc67bdf82334234e35f8d3346d1af3..7b00450bcf38ca5e8e4a3e47e33c6504
      /// owed in [`Owed`]'s order. The hazard sets start again where it is paid, which orders
      /// everything before it: the command that pays it reads them first, to count it by what that
 diff --git a/crates/metal2vulkan-runtime/src/record.rs b/crates/metal2vulkan-runtime/src/record.rs
-index 7bb265bc5ead6dfa9485022f737d9b901112b654..92c2c19bf58c6ed852bcff43cb48ac73e623c7c5 100644
+index 188f838a3d83ede394663a6a54507fcd69309162..2be8c84f92e5d7d2ac385f04e55b67e85e182125 100644
 --- a/crates/metal2vulkan-runtime/src/record.rs
 +++ b/crates/metal2vulkan-runtime/src/record.rs
 @@ -6,6 +6,8 @@ use crate::device::{lock, Core};
@@ -88,27 +88,27 @@ index 7bb265bc5ead6dfa9485022f737d9b901112b654..92c2c19bf58c6ed852bcff43cb48ac73
  use crate::times::{self, Pair};
  use ash::vk;
  use std::sync::Mutex;
-@@ -27,6 +29,8 @@ pub(crate) struct Recorder {
-     buffers: Vec<vk::CommandBuffer>,
-     used: usize,
+@@ -29,6 +31,8 @@ pub(crate) struct Recorder {
+     secondary: Vec<vk::CommandBuffer>,
+     secondary_used: usize,
      pub(crate) hazards: Hazards,
 +    pub(crate) render_tables: Option<[Tables; TABLES]>,
 +    pub(crate) render_push: Vec<u8>,
  }
  
  impl Recorder {
-@@ -214,6 +218,8 @@ impl Recorders {
-             buffers: Vec::new(),
-             used: 0,
+@@ -248,6 +252,8 @@ impl Recorders {
+             secondary: Vec::new(),
+             secondary_used: 0,
              hazards: Hazards::default(),
 +            render_tables: None,
 +            render_push: Vec::new(),
          })
      }
  
-@@ -240,8 +246,15 @@ impl Recorders {
-         let reset = unsafe { core.device.reset_command_pool(recorder.pool, flags) };
+@@ -275,8 +281,15 @@ impl Recorders {
          recorder.used = 0;
+         recorder.secondary_used = 0;
          match warm {
 -            true => recorder.hazards.clear(),
 -            false => recorder.hazards = Hazards::default(),
@@ -125,10 +125,10 @@ index 7bb265bc5ead6dfa9485022f737d9b901112b654..92c2c19bf58c6ed852bcff43cb48ac73
          let mut idle = lock(&self.idle);
          if reset.is_err() || idle.warm.len() + idle.cold.len() >= IDLE_MAX {
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index f88da6c31ea0a23e2df7c93fcbe833f8001c7cae..712bcbeeb2ba7a09d242d6ba131b786b99aa8528 100644
+index 51cf82a9db207fb1e28c538962f583b220733163..9d58333ee2c69a5c1813ad57c9fc93fc40b5ac31 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -579,7 +579,7 @@ enum Bound {
+@@ -580,7 +580,7 @@ enum Bound {
  
  /// One function's argument tables: their objects borrowed from what the command buffer keeps
  /// (`crate::kept`).
@@ -137,7 +137,7 @@ index f88da6c31ea0a23e2df7c93fcbe833f8001c7cae..712bcbeeb2ba7a09d242d6ba131b786b
      buffers: Vec<Bound>,
      textures: Vec<Option<Lent<Texture>>>,
      samplers: Vec<Option<Lent<SamplerState>>>,
-@@ -588,7 +588,7 @@ struct Tables {
+@@ -589,7 +589,7 @@ struct Tables {
  }
  
  impl Tables {
@@ -146,7 +146,7 @@ index f88da6c31ea0a23e2df7c93fcbe833f8001c7cae..712bcbeeb2ba7a09d242d6ba131b786b
          Tables {
              buffers: vec![Bound::Empty; BUFFER_SLOTS as usize],
              textures: vec![None; TEXTURE_SLOTS as usize],
-@@ -597,6 +597,24 @@ impl Tables {
+@@ -598,6 +598,24 @@ impl Tables {
          }
      }
  
@@ -171,7 +171,7 @@ index f88da6c31ea0a23e2df7c93fcbe833f8001c7cae..712bcbeeb2ba7a09d242d6ba131b786b
      /// Binds `texture` at `slot`, counting it where it is over a buffer in an image of its own.
      fn set_texture(&mut self, slot: u32, texture: Option<Lent<Texture>>) {
          let held = &mut self.textures[slot as usize];
-@@ -1028,12 +1046,13 @@ impl CommandBuffer {
+@@ -1035,13 +1053,14 @@ impl CommandBuffer {
                      positions: pass.positions.is_some(),
                      ..Raster::default()
                  };
@@ -181,12 +181,13 @@ index f88da6c31ea0a23e2df7c93fcbe833f8001c7cae..712bcbeeb2ba7a09d242d6ba131b786b
                      core,
                      building: Some(building),
                      command,
+                     deferred,
 -                    tables: std::array::from_fn(|_| Tables::new()),
 +                    tables,
                      pipeline: None,
                      base: None,
                      words: 0,
-@@ -1087,7 +1106,7 @@ impl CommandBuffer {
+@@ -1095,7 +1114,7 @@ impl CommandBuffer {
                      inputs_bound: false,
                      facts: Facts::default(),
                      declared: Declarations::default(),
@@ -195,7 +196,7 @@ index f88da6c31ea0a23e2df7c93fcbe833f8001c7cae..712bcbeeb2ba7a09d242d6ba131b786b
                      blocks: Default::default(),
                      push_filled: false,
                      dirty_offsets: [0; TABLES],
-@@ -2755,41 +2774,44 @@ impl RenderCommandEncoder {
+@@ -2804,41 +2823,44 @@ impl RenderCommandEncoder {
              // Binding `c` the view of colour `c` (including second planes below `IN_PLACE_COLORS`)
              // where the pass renders it as its own input, in the general layout it renders it in;
              // the others stay unwritten, as no read takes them (a partially bound binding).
@@ -264,7 +265,7 @@ index f88da6c31ea0a23e2df7c93fcbe833f8001c7cae..712bcbeeb2ba7a09d242d6ba131b786b
              self.inputs = Some(set);
              self.inputs_bound = false;
          }
-@@ -5739,6 +5761,10 @@ impl RenderCommandEncoder {
+@@ -5845,6 +5867,10 @@ impl RenderCommandEncoder {
                  building.owe_pass();
              }
          }
@@ -276,10 +277,10 @@ index f88da6c31ea0a23e2df7c93fcbe833f8001c7cae..712bcbeeb2ba7a09d242d6ba131b786b
      }
  }
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index 5f40dc8298fe7bfe1268c10bcc74772690587bc7..dde7f4a89a345462bf374148848506e0bbc2e882 100644
+index c53ce07e46a237e2720e13e131c6527f7deee9a7..81d04530037ddd1f9d88c1e59f597eea2d300804 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
-@@ -469,6 +469,35 @@ impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
+@@ -481,6 +481,35 @@ impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
      }
  }
  
@@ -315,7 +316,7 @@ index 5f40dc8298fe7bfe1268c10bcc74772690587bc7..dde7f4a89a345462bf374148848506e0
  /// Cache key for a [`Framebuffer`]: the monotonic identity of its render pass [`Object`],
  /// render area, layer count, and the monotonic identities of each [`AttachmentView`].
  #[derive(Clone, PartialEq, Eq, Hash)]
-@@ -476,7 +505,7 @@ struct FramebufferKey {
+@@ -488,7 +517,7 @@ struct FramebufferKey {
      pass_id: u64,
      reach: [u32; 2],
      layers: u32,
@@ -324,10 +325,10 @@ index 5f40dc8298fe7bfe1268c10bcc74772690587bc7..dde7f4a89a345462bf374148848506e0
  }
  
  /// A cached framebuffer value guarded by `Weak` references to every attachment view it names.
-@@ -954,33 +983,35 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
-     if shape.is_resumed() {
-         let _ = resume.set(Arc::clone(&begin));
-     }
+@@ -1088,33 +1117,35 @@ pub(crate) fn begun(
+         None
+     };
+     drop(kept);
 -    let views: Vec<vk::ImageView> = laid.iter().map(|l| l.view).collect();
 -    let cache_key_and_guards = laid
 -        .iter()
@@ -386,7 +387,7 @@ index 5f40dc8298fe7bfe1268c10bcc74772690587bc7..dde7f4a89a345462bf374148848506e0
      };
      Ok(Begun {
          held: Arc::new(BegunHeld {
-@@ -1026,7 +1057,7 @@ fn framebuffer(
+@@ -1161,7 +1192,7 @@ fn framebuffer(
  
  #[cfg(test)]
  mod framebuffer_cache_tests {
@@ -395,7 +396,7 @@ index 5f40dc8298fe7bfe1268c10bcc74772690587bc7..dde7f4a89a345462bf374148848506e0
      use std::sync::Arc;
  
      fn key(pass_id: u64, view_ids: &[u64]) -> FramebufferKey {
-@@ -1034,7 +1065,7 @@ mod framebuffer_cache_tests {
+@@ -1169,7 +1200,7 @@ mod framebuffer_cache_tests {
              pass_id,
              reach: [1080, 2340],
              layers: 1,
@@ -404,7 +405,7 @@ index 5f40dc8298fe7bfe1268c10bcc74772690587bc7..dde7f4a89a345462bf374148848506e0
          }
      }
  
-@@ -1101,4 +1132,19 @@ mod framebuffer_cache_tests {
+@@ -1236,4 +1267,19 @@ mod framebuffer_cache_tests {
          assert_eq!(cache.find(&key(1, &[2])), None);
          assert_eq!(cache.find(&key(1, &[3])), Some(3));
      }

@@ -28,10 +28,10 @@ Signed-off-by: Baran Yilmaz <gereksiz343575@gmail.com>
  2 files changed, 394 insertions(+), 20 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index ee71c98924093d9e93594122aa958ca0fdc3e5a5..80075a955ca3d946f5b4c74bec89a133bf2caa8b 100644
+index 6e0d4142ac613121c8d8971ea1d37a46abf4e15c..cf01f640d3bd63fc48f7735cd117043885b84005 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
-@@ -615,15 +615,25 @@ impl Resolve {
+@@ -614,15 +614,25 @@ impl Resolve {
          }
      }
  
@@ -61,7 +61,7 @@ index ee71c98924093d9e93594122aa958ca0fdc3e5a5..80075a955ca3d946f5b4c74bec89a133
      }
  }
  
-@@ -694,14 +704,36 @@ impl StandIn {
+@@ -693,14 +703,36 @@ impl StandIn {
          old: vk::ImageLayout,
          new: vk::ImageLayout,
      ) -> vk::ImageMemoryBarrier2<'static> {
@@ -101,7 +101,7 @@ index ee71c98924093d9e93594122aa958ca0fdc3e5a5..80075a955ca3d946f5b4c74bec89a133
      }
  
      /// The copy of the render area `reach` between the plane and the stand-in: into the stand-in
-@@ -831,15 +863,25 @@ impl Target {
+@@ -830,15 +862,25 @@ impl Target {
          }
      }
  
@@ -131,7 +131,7 @@ index ee71c98924093d9e93594122aa958ca0fdc3e5a5..80075a955ca3d946f5b4c74bec89a133
      }
  
      /// Its level and layers, every aspect.
-@@ -869,6 +911,121 @@ pub(crate) fn layout_barrier(
+@@ -868,6 +910,121 @@ pub(crate) fn layout_barrier(
          .subresource_range(range)
  }
  
@@ -253,7 +253,7 @@ index ee71c98924093d9e93594122aa958ca0fdc3e5a5..80075a955ca3d946f5b4c74bec89a133
  /// The granularity, in pixels a side, to which a pass's Vulkan render area rounds Metal's area up
  /// (`Pass::reach`).
  pub(crate) const REACH: u32 = 32;
-@@ -1793,3 +1950,211 @@ pub(crate) fn clear_color(
+@@ -1792,3 +1949,211 @@ pub(crate) fn clear_color(
          _ => None,
      }
  }
@@ -466,10 +466,10 @@ index ee71c98924093d9e93594122aa958ca0fdc3e5a5..80075a955ca3d946f5b4c74bec89a133
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 712bcbeeb2ba7a09d242d6ba131b786b99aa8528..dc4aba7eed8a7ef7684e372b2c1006550c1399d5 100644
+index 9d58333ee2c69a5c1813ad57c9fc93fc40b5ac31..cff51dfe978fa89e52f25ca16aee23e4081bd593 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -1314,13 +1314,13 @@ fn begin(
+@@ -1334,13 +1334,13 @@ fn begin(
      let earlier = [memory_barrier(Reach::Commands)];
      let mut away: Vec<vk::ImageMemoryBarrier2> = (pass.targets())
          .filter(|t| t.moves())
@@ -485,7 +485,7 @@ index 712bcbeeb2ba7a09d242d6ba131b786b99aa8528..dc4aba7eed8a7ef7684e372b2c100655
          );
      }
      // Each marked plane's stand-in (`crate::pass::StandIn`) moves from undefined: to the transfer
-@@ -1332,13 +1332,15 @@ fn begin(
+@@ -1352,13 +1352,15 @@ fn begin(
              true => into,
              false => attachment,
          };
@@ -503,7 +503,7 @@ index 712bcbeeb2ba7a09d242d6ba131b786b99aa8528..dc4aba7eed8a7ef7684e372b2c100655
          // SAFETY: the command buffer records outside any render pass and keeps each attachment's
          // texture until it retires; each attachment is in its home layout between commands,
          // which the barrier moves to the layout the pass names.
-@@ -1346,7 +1348,7 @@ fn begin(
+@@ -1366,7 +1368,7 @@ fn begin(
              device.cmd_pipeline_barrier2(
                  command,
                  &vk::DependencyInfo::default()
@@ -512,7 +512,7 @@ index 712bcbeeb2ba7a09d242d6ba131b786b99aa8528..dc4aba7eed8a7ef7684e372b2c100655
                      .image_memory_barriers(&away),
              );
          }
-@@ -5527,7 +5529,7 @@ impl RenderCommandEncoder {
+@@ -5630,7 +5632,7 @@ impl RenderCommandEncoder {
          let moved = &self.moved;
          let mut back: Vec<vk::ImageMemoryBarrier2> = (self.pass.targets())
              .filter(|t| t.moves() && !moved.iter().any(|m| m.hazard == t.texture.hazard_id()))
@@ -521,7 +521,7 @@ index 712bcbeeb2ba7a09d242d6ba131b786b99aa8528..dc4aba7eed8a7ef7684e372b2c100655
              .chain(
                  moved
                      .iter()
-@@ -5538,7 +5540,7 @@ impl RenderCommandEncoder {
+@@ -5641,7 +5643,7 @@ impl RenderCommandEncoder {
              back.extend(
                  (self.pass.resolves())
                      .filter(|r| r.moves())
@@ -530,7 +530,7 @@ index 712bcbeeb2ba7a09d242d6ba131b786b99aa8528..dc4aba7eed8a7ef7684e372b2c100655
              );
          }
          // Each stand-in the pass stores from moves to the transfer source layout, for its copy
-@@ -5548,7 +5550,7 @@ impl RenderCommandEncoder {
+@@ -5651,7 +5653,7 @@ impl RenderCommandEncoder {
          back.extend(
              (self.pass.stand_ins())
                  .filter(|s| s.copy_out)
@@ -539,7 +539,7 @@ index 712bcbeeb2ba7a09d242d6ba131b786b99aa8528..dc4aba7eed8a7ef7684e372b2c100655
          );
          let device = &core.device;
          // SAFETY: the command buffer is inside the pass's rendering, which nothing else records
-@@ -5568,17 +5570,24 @@ impl RenderCommandEncoder {
+@@ -5674,17 +5676,24 @@ impl RenderCommandEncoder {
              // segment's next command's, or its end's.
              building.owe_pass();
          } else {

@@ -32,12 +32,12 @@ Signed-off-by: Baran Yilmaz <gereksiz343575@gmail.com>
  3 files changed, 254 insertions(+), 13 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index 782de821b5c88be61be5ce4e9131516d40aee3fe..5f40dc8298fe7bfe1268c10bcc74772690587bc7 100644
+index d472e987751a5658cb51f599ef863e7367339821..c53ce07e46a237e2720e13e131c6527f7deee9a7 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
 @@ -54,15 +54,24 @@ use crate::device::{lock, Core};
  use crate::error::Error;
- use crate::pass::{Pass, Target};
+ use crate::pass::{LoadAction, Pass, RenderPassDescriptor, StoreAction, Target};
  use crate::reaper::{Free, Job};
 +use crate::texture::AttachmentView;
  use ash::vk;
@@ -60,7 +60,7 @@ index 782de821b5c88be61be5ce4e9131516d40aee3fe..5f40dc8298fe7bfe1268c10bcc747726
  /// The attachments' formats and samples of a pass, which a render pipeline knows: what a render
  /// pass object it is made against holds, and what Vulkan's render pass compatibility compares.
  #[derive(Clone, PartialEq, Eq, Hash)]
-@@ -366,6 +375,7 @@ impl Shape {
+@@ -378,6 +387,7 @@ impl Shape {
              .map_err(Error::vulkan("vkCreateRenderPass2"))?;
          core.counters.rise(Gauge::RenderPasses);
          Ok(Arc::new(Object {
@@ -68,7 +68,7 @@ index 782de821b5c88be61be5ce4e9131516d40aee3fe..5f40dc8298fe7bfe1268c10bcc747726
              core: Arc::clone(core),
              pass,
              subpass: active,
-@@ -377,6 +387,7 @@ impl Shape {
+@@ -389,6 +399,7 @@ impl Shape {
  /// or the device's list holds it: after the pipelines made against it, whose frees its holder gave
  /// the reaper first.
  pub(crate) struct Object {
@@ -76,7 +76,7 @@ index 782de821b5c88be61be5ce4e9131516d40aee3fe..5f40dc8298fe7bfe1268c10bcc747726
      core: Arc<Core>,
      pass: vk::RenderPass,
      subpass: u32,
-@@ -458,9 +469,95 @@ impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
+@@ -470,9 +481,95 @@ impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
      }
  }
  
@@ -173,7 +173,7 @@ index 782de821b5c88be61be5ce4e9131516d40aee3fe..5f40dc8298fe7bfe1268c10bcc747726
  }
  
  impl Keeps {
-@@ -500,6 +597,7 @@ impl RenderPasses {
+@@ -512,6 +609,7 @@ impl RenderPasses {
              compat: Mutex::new(Vec::new()),
              kept: Mutex::new(Keeps {
                  passes: Kept::new(),
@@ -181,7 +181,7 @@ index 782de821b5c88be61be5ce4e9131516d40aee3fe..5f40dc8298fe7bfe1268c10bcc747726
              }),
          }
      }
-@@ -535,7 +633,10 @@ impl RenderPasses {
+@@ -547,7 +645,10 @@ impl RenderPasses {
      /// Forgets every render pass object the device keeps: at its teardown, as each holds the
      /// core.
      pub(crate) fn clear(&self) {
@@ -193,7 +193,7 @@ index 782de821b5c88be61be5ce4e9131516d40aee3fe..5f40dc8298fe7bfe1268c10bcc747726
          lock(&self.compat).clear();
      }
  }
-@@ -699,11 +800,12 @@ fn stencil_clear(t: &Target) -> u32 {
+@@ -819,11 +920,12 @@ fn stencil_clear(t: &Target) -> u32 {
      unsafe { t.clear.depth_stencil.stencil }
  }
  
@@ -208,7 +208,7 @@ index 782de821b5c88be61be5ce4e9131516d40aee3fe..5f40dc8298fe7bfe1268c10bcc747726
      clear: vk::ClearValue,
  }
  
-@@ -720,11 +822,13 @@ fn color(t: &Target) -> Laid {
+@@ -840,11 +942,13 @@ fn color(t: &Target) -> Laid {
                  vk::ImageLayout::ATTACHMENT_OPTIMAL,
              ),
              view: s.view,
@@ -222,7 +222,7 @@ index 782de821b5c88be61be5ce4e9131516d40aee3fe..5f40dc8298fe7bfe1268c10bcc747726
              clear: t.clear,
          },
      }
-@@ -785,6 +889,7 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+@@ -909,6 +1013,7 @@ pub(crate) fn begun(
                      layout: t.layout,
                  },
                  view: a.view,
@@ -230,7 +230,7 @@ index 782de821b5c88be61be5ce4e9131516d40aee3fe..5f40dc8298fe7bfe1268c10bcc747726
                  clear,
              }))
          }
-@@ -796,9 +901,9 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+@@ -920,9 +1025,9 @@ pub(crate) fn begun(
      );
      let mut resolve = |r: &crate::pass::Resolve| {
          let a = &r.attachment;
@@ -243,7 +243,7 @@ index 782de821b5c88be61be5ce4e9131516d40aee3fe..5f40dc8298fe7bfe1268c10bcc747726
          };
          let mut described = Described::color(a.format, a.samples, resolve_ops, layout);
          if a.aspects != vk::ImageAspectFlags::COLOR {
-@@ -807,6 +912,7 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+@@ -931,6 +1036,7 @@ pub(crate) fn begun(
          push(Laid {
              described,
              view,
@@ -251,9 +251,9 @@ index 782de821b5c88be61be5ce4e9131516d40aee3fe..5f40dc8298fe7bfe1268c10bcc747726
              clear: vk::ClearValue::default(),
          })
      };
-@@ -849,7 +955,33 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
-         let _ = resume.set(Arc::clone(&begin));
-     }
+@@ -983,7 +1089,33 @@ pub(crate) fn begun(
+     };
+     drop(kept);
      let views: Vec<vk::ImageView> = laid.iter().map(|l| l.view).collect();
 -    let framebuffer = framebuffer(core, &begin, &views, pass)?;
 +    let cache_key_and_guards = laid
@@ -286,7 +286,7 @@ index 782de821b5c88be61be5ce4e9131516d40aee3fe..5f40dc8298fe7bfe1268c10bcc747726
      Ok(Begun {
          held: Arc::new(BegunHeld {
              begin,
-@@ -891,3 +1023,82 @@ fn framebuffer(
+@@ -1026,3 +1158,82 @@ fn framebuffer(
          _pass: Arc::clone(pass),
      }))
  }
@@ -370,10 +370,10 @@ index 782de821b5c88be61be5ce4e9131516d40aee3fe..5f40dc8298fe7bfe1268c10bcc747726
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
-index 7053cc8c0d46e5a3c1cab81e187b944a289e253e..ba72b3f92d32547c36395d9a29564f908430e203 100644
+index d43ec9587979dbbe7b6d165c0ae88722c7f0373b..7c0104fe35e33e34c5c5b3e6f646a58bc026d360 100644
 --- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
-@@ -208,11 +208,26 @@ mod on_device {
+@@ -227,11 +227,26 @@ mod on_device {
              run(name, &command_buffer);
              assert_eq!(read(&color, 4), texels(|_, _| BLUE), "{name}");
              drop(command_buffer);
@@ -406,10 +406,10 @@ index 7053cc8c0d46e5a3c1cab81e187b944a289e253e..ba72b3f92d32547c36395d9a29564f90
              drop(device);
              let dropped = counters.gauges();
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 012f66fa7447d233dd64c376317be9bf3a60f136..9565c501c348230f4d480107e91d7f1458d88ab7 100644
+index a1dd937c8d07b147d78bde4fb2559f16deff1316..549917d95ef107ddfe240ac5a1143a39f4757851 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -405,12 +405,18 @@ impl ShadowView {
+@@ -403,12 +403,18 @@ impl ShadowView {
      }
  }
  
@@ -428,7 +428,7 @@ index 012f66fa7447d233dd64c376317be9bf3a60f136..9565c501c348230f4d480107e91d7f14
      level: u32,
      /// Its first layer: a slice, or a 3D image's depth plane.
      layer: u32,
-@@ -420,6 +426,13 @@ pub(crate) struct AttachmentView {
+@@ -418,6 +424,13 @@ pub(crate) struct AttachmentView {
      view: vk::ImageView,
  }
  
@@ -442,7 +442,7 @@ index 012f66fa7447d233dd64c376317be9bf3a60f136..9565c501c348230f4d480107e91d7f14
  impl crate::kept::Handle for Arc<AttachmentView> {
      /// The view itself.
      type Kept = Arc<AttachmentView>;
-@@ -7636,6 +7649,7 @@ pub(crate) trait TextureObject {
+@@ -7634,6 +7647,7 @@ pub(crate) trait TextureObject {
                  }?;
                  core.counters.rise(Gauge::AttachmentViews);
                  let held = Arc::new(AttachmentView {
@@ -450,7 +450,7 @@ index 012f66fa7447d233dd64c376317be9bf3a60f136..9565c501c348230f4d480107e91d7f14
                      level: level_in_image,
                      layer: first,
                      layers,
-@@ -7723,6 +7737,7 @@ pub(crate) trait TextureObject {
+@@ -7721,6 +7735,7 @@ pub(crate) trait TextureObject {
                  }?;
                  core.counters.rise(Gauge::AttachmentViews);
                  let held = Arc::new(AttachmentView {
