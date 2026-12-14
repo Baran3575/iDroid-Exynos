@@ -13,6 +13,7 @@
 
 #include "commpage.h"
 #include "darwin.h"
+#include "exynos_perf.h"
 #include "identity.h"
 #include "loader.h"
 #include "log.h"
@@ -148,19 +149,27 @@ const Entry kEntries[] = {
     {"hw.cpu64bit_capable", {0}, [] { return i32(1); }},
     {"hw.cpufamily", {0}, [] { return i32(static_cast<int32_t>(loader::is_macos() ? 0x1b588bb3u : 0xda33d83du)); }},
     {"hw.cpusubfamily", {0}, [] { return i32(2); }},
-    {"hw.cachelinesize", {0}, [] { return i64(128); }},
-    {"hw.l1icachesize", {0}, [] { return i64(131072); }},
-    {"hw.l1dcachesize", {0}, [] { return i64(65536); }},
-    {"hw.l2cachesize", {0}, [] { return i64(4194304); }},
+    {"hw.cachelinesize", {0}, [] { return i64(exynos_perf::topology().cacheline_bytes); }},
+    {"hw.l1icachesize", {0}, [] { return i64(exynos_perf::topology().l1i_bytes); }},
+    {"hw.l1dcachesize", {0}, [] { return i64(exynos_perf::topology().l1d_bytes); }},
+    {"hw.l2cachesize", {0}, [] { return i64(exynos_perf::topology().l2_bytes); }},
     {"hw.tbfrequency", {0}, [] { return i64(commpage::kFrequency); }},
     {"hw.pagesize32", {0}, [] { return i64(16384); }},
     {"hw.targettype", {0}, [] { return str(loader::is_macos() ? "J313" : identity::get().target_type); }},
     {"hw.product", {0}, [] { return str(loader::is_macos() ? "MacBookAir10,1" : identity::get().machine); }},
-    {"hw.nperflevels", {0}, [] { return i32(1); }},
-    {"hw.perflevel0.physicalcpu", {0}, [] { return i32(ncpu()); }},
-    {"hw.perflevel0.logicalcpu", {0}, [] { return i32(ncpu()); }},
-    {"hw.perflevel0.physicalcpu_max", {0}, [] { return i32(ncpu()); }},
-    {"hw.perflevel0.logicalcpu_max", {0}, [] { return i32(ncpu()); }},
+    {"hw.nperflevels", {0}, [] { return i32(exynos_perf::topology().nperflevels); }},
+    {"hw.perflevel0.name", {0}, [] { return str("Performance"); }},
+    {"hw.perflevel0.physicalcpu", {0}, [] { return i32(exynos_perf::topology().perf0_cpus); }},
+    {"hw.perflevel0.logicalcpu", {0}, [] { return i32(exynos_perf::topology().perf0_cpus); }},
+    {"hw.perflevel0.physicalcpu_max", {0}, [] { return i32(exynos_perf::topology().perf0_cpus); }},
+    {"hw.perflevel0.logicalcpu_max", {0}, [] { return i32(exynos_perf::topology().perf0_cpus); }},
+    {"hw.perflevel0.cpusperl2", {0}, [] { return i32(exynos_perf::topology().perf0_l2_cpus); }},
+    {"hw.perflevel1.name", {0}, [] { return str("Efficiency"); }},
+    {"hw.perflevel1.physicalcpu", {0}, [] { return i32(exynos_perf::topology().perf1_cpus); }},
+    {"hw.perflevel1.logicalcpu", {0}, [] { return i32(exynos_perf::topology().perf1_cpus); }},
+    {"hw.perflevel1.physicalcpu_max", {0}, [] { return i32(exynos_perf::topology().perf1_cpus); }},
+    {"hw.perflevel1.logicalcpu_max", {0}, [] { return i32(exynos_perf::topology().perf1_cpus); }},
+    {"hw.perflevel1.cpusperl2", {0}, [] { return i32(exynos_perf::topology().perf1_l2_cpus); }},
     {"hw.optional.arm64", {0}, [] { return i32(1); }},
     {"hw.optional.neon", {0}, [] { return i32(1); }},
     {"hw.optional.floatingpoint", {0}, [] { return i32(1); }},
