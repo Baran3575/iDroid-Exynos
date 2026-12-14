@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// Exynos / Samsung Xclipse (RDNA3) host GPU diagnostics and safe thread-priority tuning.
+// Exynos / Samsung Xclipse (RDNA3) host GPU diagnostics and general RLIMIT_NICE clamping.
 
 #include <dirent.h>
 #include <errno.h>
@@ -87,8 +87,8 @@ inline void probe_sgpu_devfreq(Info& info) {
   closedir(d);
 }
 
-// Lowers process nice within the caller's RLIMIT_NICE allowance so unprivileged Android builds
-// never hit EACCES or permanently trap threads at a higher nice value.
+// Clamps a target nice value to the caller's RLIMIT_NICE allowance so unprivileged Android
+// processes never hit EACCES or permanently trap threads at a higher nice value.
 inline int clamp_nice(int target_nice) {
   struct rlimit rl {};
   int min_allowed = 0;
@@ -96,11 +96,6 @@ inline int clamp_nice(int target_nice) {
     min_allowed = 20 - static_cast<int>(rl.rlim_cur);
   }
   return target_nice < min_allowed ? min_allowed : target_nice;
-}
-
-inline void tune_process_nice(int target_nice) {
-  int clamped = clamp_nice(target_nice);
-  if (clamped < 0) (void)setpriority(PRIO_PROCESS, 0, clamped);
 }
 
 }  // namespace detail
@@ -132,7 +127,6 @@ inline Info init(LogFn say) {
   if (info.cur_khz > 0 || info.max_khz > 0) info.is_xclipse = true;
 
   if (info.is_exynos || info.is_xclipse) {
-    detail::tune_process_nice(-4);
     say("xclipse-rdna3: soc=%s vulkan=%s sgpu_gov=%s freq=%lld/%lld/%lld MHz",
         info.soc_model[0] ? info.soc_model : "unknown",
         info.vulkan_hw[0] ? info.vulkan_hw : "unknown",
