@@ -12,8 +12,8 @@ Upstream-Status: Pending
 Signed-off-by: Baran Yilmaz <gereksiz343575@gmail.com>
 ---
  .../src/render_encoder.rs                     | 90 ++++++++++++-------
- .../metal2vulkan-runtime/src/tests/fetch.rs   | 49 ++++++++++
- 2 files changed, 107 insertions(+), 32 deletions(-)
+ .../metal2vulkan-runtime/src/tests/fetch.rs   | 66 +++++++++++++-
+ 2 files changed, 120 insertions(+), 36 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
 index efd2b98b6718e8f68ea3d1aca6b94d4dddd0bd43..7123a9449efd6e010f71171cc3d72a0fd3a31a51 100644
@@ -147,10 +147,26 @@ index efd2b98b6718e8f68ea3d1aca6b94d4dddd0bd43..7123a9449efd6e010f71171cc3d72a0f
                      self.fetch_split_tail = true;
                      return Ok(());
 diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
-index 49988aaeba63a5de43fcffe90e05781414f50603..82fa5427336d6b63d0598fc1c449d1dfb4f051d5 100644
+index 49988aaeba63a5de43fcffe90e05781414f50603..a95463db5d5d593af2009388978fea958e9b9201 100644
 --- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
-@@ -406,7 +406,56 @@ pub(crate) mod on_device {
+@@ -20,10 +20,11 @@ pub(crate) mod on_device {
+     use crate::texture::TextureObject;
+     use crate::{
+         Buffer, BufferLayout, ClearColor, ColorAttachmentDescriptor, CommandQueue, Device,
+-        DeviceOptions, DrawKind, Error, ExportHandle, FunctionDescriptor, Gap, IndexClass,
+-        Instance, Library, LoadAction, MemoryClass, PixelFormat, PlaneSpec, PrimitiveType, Region,
+-        RenderPassDescriptor, RenderPipelineDescriptor, StageSource, SurfaceForm, SurfaceSpec,
+-        Texture, TextureDescriptor, TexturePlace, TextureType, TextureUsage, VisibilityResultMode,
++        DeviceOptions, DrawKind, Error, ExportHandle, FunctionDescriptor, Gap, IndexBuffer,
++        IndexClass, IndexType, Instance, Library, LoadAction, MemoryClass, PixelFormat, PlaneSpec,
++        PrimitiveType, Region, RenderPassDescriptor, RenderPipelineDescriptor, StageSource,
++        SurfaceForm, SurfaceSpec, Texture, TextureDescriptor, TexturePlace, TextureType,
++        TextureUsage, VisibilityResultMode,
+     };
+     use metal2vulkan_devtools::{engine_dir, llvm_assemble_text, AssembleError};
+ 
+@@ -406,7 +407,64 @@ pub(crate) mod on_device {
                  "{name}: both draws see every earlier write"
              );
  
@@ -160,7 +176,10 @@ index 49988aaeba63a5de43fcffe90e05781414f50603..82fa5427336d6b63d0598fc1c449d1df
 +            let whole = [-1.0f32, -1.0, 3.0, -1.0, -1.0, 3.0];
 +            let positions = buffers.of(&device, &floats(&whole.repeat(2)));
 +            let colors_buf = buffers.of(&device, &floats(&vec![0.0; 24]));
-+            let idx_bytes: Vec<u8> = [0u16, 1, 2].into_iter().flat_map(u16::to_le_bytes).collect();
++            let idx_bytes: Vec<u8> = [0u16, 1, 2]
++                .into_iter()
++                .flat_map(u16::to_le_bytes)
++                .collect();
 +            let idx = buffers.of(&device, &idx_bytes);
 +            let upload = queue.command_buffer().expect("a command buffer");
 +            (upload.record_for_test(&[], |_, _| {})).expect("upload");
@@ -176,20 +195,25 @@ index 49988aaeba63a5de43fcffe90e05781414f50603..82fa5427336d6b63d0598fc1c449d1df
 +            enc.set_vertex_buffer(Some(&positions), 0, 0).expect("pos");
 +            enc.set_vertex_buffer(Some(&colors_buf), 0, 1).expect("col");
 +            enc.set_render_pipeline_state(&state).expect("pso");
-+            enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0).expect("split 1");
-+            enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0).expect("single direct");
++            enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0)
++                .expect("split 1");
++            enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++                .expect("single direct");
 +            enc.draw_indexed_primitives(
 +                PrimitiveType::Triangle,
 +                3,
-+                IndexClass::UInt16,
-+                &idx,
-+                0,
++                IndexBuffer {
++                    buffer: &idx,
++                    offset: 0,
++                    index_type: IndexType::UInt16,
++                },
 +                1,
 +                0,
 +                0,
 +            )
 +            .expect("single indexed");
-+            enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0).expect("split 2");
++            enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0)
++                .expect("split 2");
 +            enc.end_encoding();
 +            run(name, &cb);
 +            let m_after = counters.metrics();
