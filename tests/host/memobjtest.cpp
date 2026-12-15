@@ -1118,6 +1118,34 @@ int main() {
     vm::release(base, 4 * span);
   }
 
+  // Repeated vm_copy from a cow_ro source must preserve logical PROT_WRITE on src.
+  {
+    constexpr uint64_t src = 0x402000000ull;
+    constexpr uint64_t dst1 = 0x402100000ull;
+    constexpr uint64_t dst2 = 0x402200000ull;
+    constexpr size_t len = 128 * 1024;
+    if (mmap(reinterpret_cast<void*>(src), len, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED ||
+        mmap(reinterpret_cast<void*>(dst1), len, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED ||
+        mmap(reinterpret_cast<void*>(dst2), len, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+      fatal("mmap cow_ro vm_copy buffers failed");
+    memset(reinterpret_cast<void*>(src), 0x42, len);
+    check(memobj::vm_copy(src, len, dst1) == 0, "first CoW vm_copy succeeds");
+    // Second vm_copy when src is already cow_ro (host PROT_READ, logical PROT_READ|PROT_WRITE).
+    check(memobj::vm_copy(src, len, dst2) == 0, "second CoW vm_copy from cow_ro src succeeds");
+    auto* psrc = reinterpret_cast<volatile uint8_t*>(src);
+    auto* pdst1 = reinterpret_cast<volatile uint8_t*>(dst1);
+    auto* pdst2 = reinterpret_cast<volatile uint8_t*>(dst2);
+    *psrc = 0x99;
+    check(*psrc == 0x99 && *pdst1 == 0x42 && *pdst2 == 0x42,
+          "cow_ro src remains writable after repeated vm_copy and keeps snapshots isolated");
+    vm::release(src, len);
+    vm::release(dst1, len);
+    vm::release(dst2, len);
+  }
+
   cleanup_dir(path::g_shm_dir);
   printf("memobjtest: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
