@@ -411,13 +411,18 @@ jobs:
   guest-build:
     needs: [plan, guest-kept]
     if: needs.plan.outputs.guest == 'true' && needs.guest-kept.outputs.hit != 'true'
-    runs-on: xcode-27
+    runs-on: macos-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - name: Xcode
         run: |
-          echo "DEVELOPER_DIR=/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer" >> "$GITHUB_ENV"
+          if [ -d "/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer" ]; then
+            DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          else
+            DEVELOPER_DIR="$(xcode-select -p)"
+          fi
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
       - name: Installer transaction tests (macOS)
         run: |
           mkdir -p build/host

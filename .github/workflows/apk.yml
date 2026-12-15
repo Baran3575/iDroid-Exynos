@@ -83,13 +83,17 @@ jobs:
   ios:
     needs: ios-kept
     if: needs.ios-kept.outputs.hit != 'true'
-    runs-on: xcode-27
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Xcode
         run: |
-          DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          if [ -d "/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer" ]; then
+            DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          else
+            DEVELOPER_DIR="$(xcode-select -p)"
+          fi
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           DEVELOPER_DIR="$DEVELOPER_DIR" xcrun --sdk iphoneos --show-sdk-version
 
@@ -348,12 +352,18 @@ jobs:
   # before, and ios, skipped where its parts are kept, would skip them too.
   release:
     if: >-
-      !cancelled() && needs.build.result == 'success' && startsWith(github.ref, 'refs/tags/v')
+      !cancelled() && needs.build.result == 'success' && (
+        startsWith(github.ref, 'refs/tags/v') ||
+        (github.ref == 'refs/heads/main' && needs.build.outputs.signed == 'true')
+      )
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v8
         with:
           pattern: iDroid-*   # the APK's, not ios's parts
@@ -363,13 +373,48 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          TAG=$GITHUB_REF_NAME
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" out/*.apk --clobber
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="$GITHUB_REF_NAME"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" out/*.apk out/*.sha256 --clobber
+            else
+              gh release create "$TAG" out/*.apk out/*.sha256 --title "iDroid ${TAG#v}" --latest --generate-notes \
+                --verify-tag
+            fi
+            exit 0
+          fi
+
+          # On main: create a release for every successful signed build with full changelog
+          # since the base milestone tag (currently v0.9, up until v1 is tagged).
+          TAG="r-${VERSION}"
+          BASE_TAG=$(git tag -l 'v[0-9]*' --sort=-v:refname | head -n1 || true)
+          {
+            echo "## Changelog"
+            if [ -n "$BASE_TAG" ]; then
+              echo
+              echo "All commits since \`$BASE_TAG\` (towards \`v1\`):"
+              echo
+              git log --no-merges --format='- %s (%h)' "${BASE_TAG}..HEAD"
+            else
+              echo
+              git log --no-merges -n 100 --format='- %s (%h)' HEAD
+            fi
+          } > release-notes.md
+
+          if gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$TAG" -f sha="$GITHUB_SHA" -F force=true >/dev/null
           else
-            gh release create "$TAG" out/*.apk --title "iDroid ${TAG#v}" --latest --generate-notes \
-              --verify-tag
+            gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" >/dev/null
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/*.apk out/*.sha256 --clobber
+            gh release edit "$TAG" --latest --title "iDroid $VERSION" --notes-file release-notes.md
+          else
+            gh release create "$TAG" out/*.apk out/*.sha256 --verify-tag \
+              --latest --title "iDroid $VERSION" --notes-file release-notes.md
           fi
 
   # A build of main as the beta: the APK first, then the name that says its version, so the
