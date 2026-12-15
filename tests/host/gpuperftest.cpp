@@ -424,6 +424,22 @@ void test_frame_thread_names() {
   check(!GpuPerf::is_frame_thread("gpu-host") && !GpuPerf::is_frame_thread(""), "and nothing else");
 }
 
+// The policies of an Exynos 2400 (s5e9945): 4x A520 at 1.959 GHz, 3x A720 at 2.592, 2x A720 at
+// 2.900 and one Cortex-X4 at 3.110, each cluster a policy of its own.
+std::vector<GpuPolicy> exynos2400() {
+  return {{1959000, {0, 1, 2, 3}}, {2592000, {4, 5, 6}}, {2900000, {7, 8}}, {3110000, {9}}};
+}
+
+void test_exynos2400_plan() {
+  Fake fake;
+  g = &fake;
+  fake.policies = exynos2400();
+  fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+  GpuPlan plan = gpu_plan(fake.policies, fake.allowed);
+  check(plan.has_p_cores, "Exynos 2400's four clusters are a heterogeneous CPU");
+  check(joined(plan.cpus) == "4,5,6,7,8,9", "Exynos 2400 P set is the six CPUs above 1.959 GHz");
+}
+
 }  // namespace
 
 int main() {
@@ -440,6 +456,7 @@ int main() {
   test_scan_without_init();
   test_no_plan_no_scan();
   test_frame_thread_names();
+  test_exynos2400_plan();
   printf("%s: %d failure(s)\n", failures ? "FAIL" : "ok", failures);
   return failures != 0;
 }

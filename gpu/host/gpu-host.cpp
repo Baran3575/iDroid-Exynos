@@ -914,11 +914,7 @@ class Host {
   // for a ring whose producer moved and that holds records the process has not taken.
   void service_loop() {
     pthread_setname_np(pthread_self(), "gpu-service");
-    {
-      int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
-      perf_.boost_tid(tid, -8, true);
-      perf_.apply_placement();
-    }
+    perf_.apply_placement();
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t serviced = 0;
     for (;;) {
@@ -927,6 +923,57 @@ class Host {
         irq_changed_.wait(hold, [&] { return raised_ != serviced; });
         serviced = raised_;
       }
+      struct PendingReply {
+        uint64_t seqno;
+        uint32_t type;
+        std::vector<uint8_t> bytes;
+      };
+      std::vector<PendingReply> pending_replies;
+      bool copied = false;
+      auto flush_control = [&]() {
+        if (copied) {
+          copy_changed_.notify_all();
+          copied = false;
+        }
+        if (!pending_replies.empty()) {
+          bool deferred_answered = false;
+          {
+            std::lock_guard<std::mutex> hold(lock_);
+            for (auto& msg : pending_replies) {
+              auto it = waiters_.find(msg.seqno);
+              if (it != waiters_.end()) {
+                if (it->second.seed && msg.type == RGFX_EVT_PIPELINE_REFLECTION) {
+                  if (shared_pipelines_)
+                    shared_pipelines_->seed(msg.bytes.data(), static_cast<uint32_t>(msg.bytes.size()),
+                                            it->second.seed_order++);
+                  continue;
+                }
+                if (it->second.type == msg.type) {
+                  it->second.reply = std::move(msg.bytes);
+                  it->second.done = true;
+                  it->second.changed.notify_one();
+                }
+                continue;
+              }
+              RgfxMsgHeader mh = {};
+              memcpy(&mh, msg.bytes.data(), sizeof mh);
+              bool refused = false;
+              uint8_t refused_key[DeferredAnswers::kKeyBytes] = {};
+              if (msg.bytes.size() >= sizeof(RgfxMsgHeader) &&
+                  deferred_answers_.answer(mh, msg.bytes.data() + sizeof(RgfxMsgHeader),
+                                           static_cast<uint32_t>(msg.bytes.size() - sizeof(RgfxMsgHeader)),
+                                           &refused, refused_key)) {
+                if (shared_pipelines_)
+                  shared_pipelines_->answered(msg.bytes.data(), static_cast<uint32_t>(msg.bytes.size()),
+                                              refused ? refused_key : nullptr);
+                deferred_answered = true;
+              }
+            }
+            pending_replies.clear();
+          }
+          if (deferred_answered) deferred_changed_.notify_all();
+        }
+      };
       for (;;) {
         uint64_t produced = load64(ring0_complete() + kProducer);
         while (consumed_ != produced) {
@@ -944,50 +991,29 @@ class Host {
           if (h.type == RGFX_MSG_PAD || h.size < sizeof h) continue;
           memcpy(&h, bytes.data(), sizeof h);
           if (h.type == kPresentCopied) {
-            std::lock_guard<std::mutex> hold(present_lock_);
-            auto pending = copies_.find(h.seqno);
-            if (pending != copies_.end()) {
-              pending->second = CopyState::kDrawn;
-              copy_changed_.notify_all();
+            {
+              std::lock_guard<std::mutex> hold(present_lock_);
+              auto pending = copies_.find(h.seqno);
+              if (pending != copies_.end()) {
+                pending->second = CopyState::kDrawn;
+                copied = true;
+              }
             }
+            if (copied) flush_control();
             continue;
           }
           if (h.type == RGFX_EVT_COMPLETE && present_answered(h.seqno, status_of(bytes))) continue;
-          std::lock_guard<std::mutex> hold(lock_);
-          auto it = waiters_.find(h.seqno);
-          if (it != waiters_.end()) {
-            if (it->second.seed && h.type == RGFX_EVT_PIPELINE_REFLECTION) {
-              if (shared_pipelines_)
-                shared_pipelines_->seed(bytes.data(), static_cast<uint32_t>(bytes.size()),
-                                        it->second.seed_order++);
-              continue;
-            }
-            if (it->second.type == h.type) {
-              it->second.reply = std::move(bytes);
-              it->second.done = true;
-              it->second.changed.notify_one();
-            }
-            continue;
-          }
-          bool refused = false;
-          uint8_t refused_key[DeferredAnswers::kKeyBytes] = {};
-          if (bytes.size() >= sizeof(RgfxMsgHeader) &&
-              deferred_answers_.answer(h, bytes.data() + sizeof(RgfxMsgHeader),
-                                       static_cast<uint32_t>(bytes.size() - sizeof(RgfxMsgHeader)),
-                                       &refused, refused_key)) {
-            if (shared_pipelines_)
-              shared_pipelines_->answered(bytes.data(), static_cast<uint32_t>(bytes.size()),
-                                          refused ? refused_key : nullptr);
-            deferred_changed_.notify_all();
-          }
+          pending_replies.push_back({h.seqno, h.type, std::move(bytes)});
+          if (pending_replies.size() >= 64) flush_control();
         }
+        flush_control();
         arm_control();
         if (load64(ring0_complete() + kProducer) == consumed_) break;
       }
       take_display_ring();
+      bool completed = false;
       {
         std::lock_guard<std::mutex> hold(lock_);
-        bool completed = false;
         for (auto& [id, c] : clients_) {
           bool client_woke = false;
           for (Queue& q : c->queues) {
@@ -1004,8 +1030,8 @@ class Host {
           }
           if (client_woke) c->wakes_changed.notify_all();
         }
-        if (completed) queues_changed_.notify_all();
       }
+      if (completed) queues_changed_.notify_all();
     }
   }
 
@@ -3373,7 +3399,7 @@ class Host {
       say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
           (unsigned long long)presents_not_drawn_.load());
     hold.unlock();
-    if (drawn && since_ns && period_ns && g_frame_hint) {
+    if (since_ns && period_ns && g_frame_hint) {
       struct timespec ts;
       clock_gettime(CLOCK_MONOTONIC, &ts);
       const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
