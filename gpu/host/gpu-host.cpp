@@ -914,6 +914,7 @@ class Host {
   // for a ring whose producer moved and that holds records the process has not taken.
   void service_loop() {
     pthread_setname_np(pthread_self(), "gpu-service");
+    perf_.place_thread(static_cast<int32_t>(syscall(SYS_gettid)), "gpu-service");
     perf_.apply_placement();
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t serviced = 0;
@@ -3369,8 +3370,10 @@ class Host {
   // source it read. A late notice belongs to that present even if the surface ID is reused.
   //
   // `since_ns`, where nonzero, is when the compositor gave the swap (CLOCK_MONOTONIC) and
-  // `period_ns` the panel's refresh period: a present the window drew reports how long its frame
-  // took from there to the window's picture to the frame hint (frame_hint.hpp).
+  // `period_ns` the panel's refresh period: a present reports to the frame hint (frame_hint.hpp)
+  // how long its frame took from there to the window's picture when it drew, or how long the
+  // wait took to time out otherwise (which still reaches ADPF; only drawn frames enter the
+  // swap-to-picture statistics).
   int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
@@ -3403,7 +3406,9 @@ class Host {
       struct timespec ts;
       clock_gettime(CLOCK_MONOTONIC, &ts);
       const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
-      if (now > since_ns) frame_hint_.report(static_cast<int64_t>(now - since_ns), static_cast<int64_t>(period_ns));
+      if (now > since_ns)
+        frame_hint_.report(static_cast<int64_t>(now - since_ns), static_cast<int64_t>(period_ns),
+                           drawn);
       // Pick up lazily spawned frame/vGPU threads (rvg-lane-*, rvg-ring0-*) that appear
       // after QueueCreate or within apply_placement()'s 500 ms cooldown.
       static std::atomic<uint64_t> last_placement_ns{0};
