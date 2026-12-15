@@ -201,6 +201,7 @@ final class Kernel {
             if (video != null) cmd.addAll(beforeExtra, decoders);
         }
         try {
+            LogShare.beforeBoot(home);
             process = new ProcessBuilder(cmd)
                     .directory(home)
                     .redirectErrorStream(true)
@@ -773,7 +774,7 @@ final class Kernel {
      * take a slow system for a gone one and end it. A listener whose queue is full answers too.
      * Not on the main thread.
      */
-    private static boolean panelAnswers(Context c) {
+    static boolean panelAnswers(Context c) {
         File path = PanelLink.socketPath(c);
         if (!path.exists()) return false;
         // Natively the connect does not wait: on a full queue it says so (EAGAIN) at once.
