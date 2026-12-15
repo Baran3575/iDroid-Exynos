@@ -1180,17 +1180,33 @@ int main() {
           "handoff: make_entry succeeds");
     uint64_t eid = 0;
     ipc::kobject_of(entry_port, &eid);
+    char backing_path[path::kMax + 64];
+    snprintf(backing_path, sizeof backing_path, "%s/mem-%llu", path::shm_dir(),
+             static_cast<unsigned long long>(eid));
+    struct stat st_before {};
+    check(stat(backing_path, &st_before) == 0, "handoff: original backing file exists");
     // Drop the entry port so eid is a zero-port collection candidate while owner_va stays mapped.
     memobj::port_gone(eid);
 
-    static pthread_barrier_t scan_bar;
+    static pthread_mutex_t hook_mu = PTHREAD_MUTEX_INITIALIZER;
+    static pthread_cond_t hook_cv = PTHREAD_COND_INITIALIZER;
+    static bool hook_entered = false;
+    static bool hook_release = false;
+    static bool worker_done = false;
     static std::atomic<int> hook_calls{0};
-    pthread_barrier_init(&scan_bar, nullptr, 2);
+    pthread_mutex_lock(&hook_mu);
+    hook_entered = false;
+    hook_release = false;
+    worker_done = false;
+    pthread_mutex_unlock(&hook_mu);
     hook_calls.store(0, std::memory_order_relaxed);
     proc::g_host_pids_hook = [](int32_t*, int) -> int {
       if (hook_calls.fetch_add(1, std::memory_order_acq_rel) == 0) {
-        pthread_barrier_wait(&scan_bar);
-        pthread_barrier_wait(&scan_bar);
+        pthread_mutex_lock(&hook_mu);
+        hook_entered = true;
+        pthread_cond_broadcast(&hook_cv);
+        while (!hook_release) pthread_cond_wait(&hook_cv, &hook_mu);
+        pthread_mutex_unlock(&hook_mu);
       }
       // Return 0 pids so the collector misses both owner_va and peer_va mappings.
       return 0;
@@ -1216,30 +1232,51 @@ int main() {
         }
       }
       for (uint64_t teid : tmp_eids) memobj::port_gone(teid);
+      pthread_mutex_lock(&hook_mu);
+      worker_done = true;
+      pthread_cond_broadcast(&hook_cv);
+      pthread_mutex_unlock(&hook_mu);
       return nullptr;
     };
-    pthread_create(&col_th, nullptr, col_fn, nullptr);
-    pthread_barrier_wait(&scan_bar);
+    check(pthread_create(&col_th, nullptr, col_fn, nullptr) == 0,
+          "handoff: collector thread created");
+    pthread_mutex_lock(&hook_mu);
+    while (!hook_entered && !worker_done) pthread_cond_wait(&hook_cv, &hook_mu);
+    const bool reached_hook = hook_entered;
+    pthread_mutex_unlock(&hook_mu);
+    check(reached_hook, "handoff: collector reached scan_mapped_entries hook");
 
-    // Collector has now snapshotted eid as a zero-port candidate. Perform the handoff now.
-    uint32_t re_port = 0;
-    made_size = len;
-    check(memobj::make_entry(&made_size, owner_va, PROT_READ | PROT_WRITE, 0, &re_port) == 0 &&
-              re_port != 0,
-          "handoff: reacquire backing via make_entry during collection succeeds");
-    uint64_t re_eid = 0;
-    ipc::kobject_of(re_port, &re_eid);
     uint64_t peer_va = 0x402400000ull;
-    check(memobj::map_entry(re_eid, &peer_va, len, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
-          "handoff: map_entry succeeds on reacquired backing");
-    memobj::port_gone(re_eid);
-    vm::release(owner_va, len);
+    if (reached_hook) {
+      // Collector has now snapshotted eid as a zero-port candidate. Perform the handoff now.
+      uint32_t re_port = 0;
+      made_size = len;
+      check(memobj::make_entry(&made_size, owner_va, PROT_READ | PROT_WRITE, 0, &re_port) == 0 &&
+                re_port != 0,
+            "handoff: reacquire backing via make_entry during collection succeeds");
+      uint64_t re_eid = 0;
+      ipc::kobject_of(re_port, &re_eid);
+      check(re_eid == eid, "handoff: make_entry(owner_va) reacquired original eid");
+      check(memobj::map_entry(re_eid, &peer_va, len, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
+            "handoff: map_entry succeeds on reacquired backing");
+      memobj::port_gone(re_eid);
+      vm::release(owner_va, len);
 
-    // Let the collector finish its scan (with 0 mapped pids) and attempt reclamation.
-    pthread_barrier_wait(&scan_bar);
+      // Let the collector finish its scan (with 0 mapped pids) and attempt reclamation.
+      pthread_mutex_lock(&hook_mu);
+      hook_release = true;
+      pthread_cond_broadcast(&hook_cv);
+      pthread_mutex_unlock(&hook_mu);
+    } else {
+      vm::release(owner_va, len);
+    }
     pthread_join(col_th, nullptr);
     proc::g_host_pids_hook = nullptr;
-    pthread_barrier_destroy(&scan_bar);
+
+    struct stat st_after {};
+    check(stat(backing_path, &st_after) == 0 && st_after.st_dev == st_before.st_dev &&
+              st_after.st_ino == st_before.st_ino,
+          "handoff: original backing file inode survived missed-map collection");
 
     // Verify eid stayed registered and its backing file can still be reopened via peer_va.
     uint32_t reopen_port = 0;
@@ -1249,6 +1286,7 @@ int main() {
           "handoff: backing remains registered and reopenable after missed-map collection");
     uint64_t reopen_eid = 0;
     ipc::kobject_of(reopen_port, &reopen_eid);
+    check(reopen_eid == eid, "handoff: reopen via peer_va returned original eid");
     uint64_t peer2_va = 0x402700000ull;
     check(memobj::map_entry(reopen_eid, &peer2_va, len, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
           "handoff: reopened backing maps cleanly after collection");
