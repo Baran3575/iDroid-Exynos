@@ -1118,7 +1118,8 @@ int main() {
     vm::release(base, 4 * span);
   }
 
-  // Repeated vm_copy from a cow_ro source must preserve logical PROT_WRITE on src.
+  // Split-protection CoW vm_copy must miss find_local_covering, preserve the writable half,
+  // keep the explicitly read-only half protected, and isolate the destination snapshot.
   {
     constexpr uint64_t src = 0x402000000ull;
     constexpr uint64_t dst1 = 0x402100000ull;
@@ -1133,17 +1134,64 @@ int main() {
       fatal("mmap cow_ro vm_copy buffers failed");
     memset(reinterpret_cast<void*>(src), 0x42, len);
     check(memobj::vm_copy(src, len, dst1) == 0, "first CoW vm_copy succeeds");
-    // Second vm_copy when src is already cow_ro (host PROT_READ, logical PROT_READ|PROT_WRITE).
-    check(memobj::vm_copy(src, len, dst2) == 0, "second CoW vm_copy from cow_ro src succeeds");
-    auto* psrc = reinterpret_cast<volatile uint8_t*>(src);
+    // Split src's logical protection so the second copy misses find_local_covering while src stays
+    // host PROT_READ across the full range.
+    memobj::on_protect(src + len / 2, len / 2, PROT_READ);
+    check(memobj::vm_copy(src, len, dst2) == 0, "second CoW vm_copy across mixed protection succeeds");
+    auto* psrc_rw = reinterpret_cast<volatile uint8_t*>(src);
+    auto* psrc_ro = reinterpret_cast<volatile uint8_t*>(src + len / 2);
     auto* pdst1 = reinterpret_cast<volatile uint8_t*>(dst1);
     auto* pdst2 = reinterpret_cast<volatile uint8_t*>(dst2);
-    *psrc = 0x99;
-    check(*psrc == 0x99 && *pdst1 == 0x42 && *pdst2 == 0x42,
-          "cow_ro src remains writable after repeated vm_copy and keeps snapshots isolated");
+    *psrc_rw = 0x99;
+    check(*psrc_rw == 0x99 && *pdst1 == 0x42 && *pdst2 == 0x42,
+          "writable half remains writable and snapshots remain isolated");
+    g_jmp_armed = 1;
+    bool ro_faulted = false;
+    if (sigsetjmp(g_jmp, 1) == 0) {
+      *psrc_ro = 0x77;
+    } else {
+      ro_faulted = true;
+    }
+    g_jmp_armed = 0;
+    check(ro_faulted && *psrc_ro == 0x42,
+          "explicitly read-only half still rejects writes after second CoW vm_copy");
     vm::release(src, len);
     vm::release(dst1, len);
     vm::release(dst2, len);
+  }
+
+  // Mapping-handoff across zero-port backing retention + map_entry() keeps the backing alive.
+  {
+    constexpr size_t len = 2 * vm::kPage;
+    uint64_t owner_va = 0x402300000ull;
+    uint32_t entry_port = 0;
+    uint64_t made_size = len;
+    if (mmap(reinterpret_cast<void*>(owner_va), len, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+      fatal("mmap handoff buffer failed");
+    memset(reinterpret_cast<void*>(owner_va), 0x5a, len);
+    check(memobj::make_entry(&made_size, owner_va, PROT_READ | PROT_WRITE, 0, &entry_port) == 0 &&
+              entry_port != 0,
+          "handoff: make_entry succeeds");
+    uint64_t eid = 0;
+    ipc::kobject_of(entry_port, &eid);
+    // Drop the entry port while owner_va remains mapped; then reacquire via make_entry and map_entry.
+    memobj::port_gone(eid);
+    uint32_t re_port = 0;
+    made_size = len;
+    check(memobj::make_entry(&made_size, owner_va, PROT_READ | PROT_WRITE, 0, &re_port) == 0 &&
+              re_port != 0,
+          "handoff: reacquire backing via make_entry succeeds");
+    uint64_t re_eid = 0;
+    ipc::kobject_of(re_port, &re_eid);
+    uint64_t peer_va = 0x402400000ull;
+    check(memobj::map_entry(re_eid, &peer_va, len, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
+          "handoff: map_entry succeeds on reacquired backing");
+    memobj::port_gone(re_eid);
+    vm::release(owner_va, len);
+    check(*reinterpret_cast<volatile uint8_t*>(peer_va) == 0x5a,
+          "handoff: peer mapping retains valid backing data after owner unmap");
+    vm::release(peer_va, len);
   }
 
   cleanup_dir(path::g_shm_dir);

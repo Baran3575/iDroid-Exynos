@@ -76,6 +76,8 @@ struct Table {
   shm::Lock lock;
   int32_t used;        // entries in use
   int32_t collect_at;  // collect when `used` reaches this
+  int32_t collect_owner_pid;
+  int64_t collect_started_ns;
   uint64_t remote_cursor;
   int32_t remote_hint;
   Entry entries[kEntries];
@@ -346,6 +348,7 @@ void collect_unlocked() {
   const bool complete = scan_mapped_entries(mapped);
   int freed = 0;
   int used = 0;
+  const int32_t self = static_cast<int32_t>(getpid());
   {
     shm::Hold h(g->lock);
     if (complete) {
@@ -367,9 +370,29 @@ void collect_unlocked() {
     // Next time when as many again have been made (a scan reads every process's maps).
     g->collect_at = g->used * 2 < 1024 ? 1024 : g->used * 2;
     if (g->collect_at > kEntries - 64) g->collect_at = kEntries - 64;
+    if (g->collect_owner_pid == self) g->collect_owner_pid = 0;
     used = g->used;
   }
   ILOG(kVm, "memory entries: %d freed, %d in use%s", freed, used, complete ? "" : " (a process could not be read)");
+}
+
+bool claim_threshold_collect() {
+  struct timespec ts {};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  const int64_t now_ns = static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+  const int32_t self = static_cast<int32_t>(getpid());
+  shm::Hold h(g->lock);
+  if (g->collect_at == 0) g->collect_at = 1024;
+  if (g->used < g->collect_at) return false;
+  const int32_t owner = g->collect_owner_pid;
+  if (owner != 0 && owner != self &&
+      (kill(owner, 0) == 0 || errno == EPERM) &&
+      now_ns - g->collect_started_ns < 500000000LL) {
+    return false;
+  }
+  g->collect_owner_pid = self;
+  g->collect_started_ns = now_ns;
+  return true;
 }
 
 // One more port names entry i. False if there is no such entry (any more).
@@ -377,6 +400,7 @@ bool retain(int i, bool* is_immutable = nullptr) {
   shm::Hold h(g->lock);
   if (i <= 0 || i >= kEntries || !g->entries[i].used) return false;
   __atomic_add_fetch(&g->entries[i].ports, 1, __ATOMIC_ACQ_REL);
+  ++g->entries[i].gen;
   if (is_immutable) *is_immutable = g->entries[i].immutable;
   return true;
 }
@@ -512,7 +536,7 @@ bool publish_split_remote(int target_task, int32_t eid, int32_t prot, uint64_t a
 int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger::kNone) {
   if (g->collect_at && g->used >= g->collect_at) {
     reclaim_dead_remote();
-    collect_unlocked();
+    if (claim_threshold_collect()) collect_unlocked();
   }
   int idx = -1;
   for (int pass = 0; pass < 2 && idx < 0; ++pass) {
@@ -991,13 +1015,14 @@ int new_view(int backing_id, uint64_t base_off, uint64_t len, int imm_filter) {
     if (imm_filter == 1 && !root.immutable) return -1;
     // Pin root_id before collect_unlocked() may run so it cannot be reclaimed underneath us.
     __atomic_add_fetch(&g->entries[root_id].ports, 1, __ATOMIC_ACQ_REL);
+    ++g->entries[root_id].gen;
     if (root_off == 0 && len == root.size) return root_id;
     root_immutable = root.immutable;
     root_ledger = root.ledger;
     if (g->collect_at == 0) g->collect_at = 1024;
     need_collect = g->used >= g->collect_at;
   }
-  if (need_collect) collect_unlocked();
+  if (need_collect && claim_threshold_collect()) collect_unlocked();
   int idx = -1;
   for (int pass = 0; pass < 2 && idx < 0; ++pass) {
     if (pass == 1) collect_unlocked();
@@ -1373,6 +1398,33 @@ int logical_prot(uint64_t addr, int host_prot) {
   return host_prot;
 }
 
+bool uniform_logical_prot(uint64_t lo, uint64_t hi, int host_prot, int* out_prot) {
+  if (g_cow_count.load(std::memory_order_relaxed) == 0) {
+    *out_prot = host_prot;
+    return true;
+  }
+  LocalGuard lg;
+  bool seen_cow = false;
+  int prot = host_prot;
+  for (int i = 0; i < g_local_used; ++i) {
+    const LocalMap& m = g_local[i];
+    if (!m.cow_ro || m.hi <= lo || m.lo >= hi) continue;
+    if (m.lo <= lo && hi <= m.hi) {
+      *out_prot = m.orig_prot;
+      return true;
+    }
+    if (!seen_cow) {
+      prot = m.orig_prot;
+      seen_cow = true;
+    } else if (m.orig_prot != prot) {
+      return false;
+    }
+  }
+  if (seen_cow && prot != host_prot) return false;
+  *out_prot = host_prot;
+  return true;
+}
+
 int zero(uint64_t addr, uint64_t size) {
   // In steps: can_store brings memory in that nobody touched yet, and the step gives it back.
   constexpr uint64_t kStep = 256 * vm::kPage;
@@ -1453,12 +1505,14 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
   // snapshot entry, remap both src (if private) and dst as MAP_PRIVATE|PROT_READ CoW.
   MapInfo mi;
   if (map_info(src, &mi) && mi.lo <= src && src + size <= mi.hi) {
-    const int src_prot = logical_prot(src, mi.prot);
-    if (src_prot & PROT_READ) {
+    int src_prot = mi.prot;
+    const bool uniform_src = uniform_logical_prot(src, src + size, mi.prot, &src_prot);
+    const bool readable = uniform_src ? ((src_prot & PROT_READ) != 0) : ((mi.prot & PROT_READ) != 0);
+    if (readable) {
       int idx = -1;
       int fd = new_backing(size, &idx, /*immutable=*/true);
       if (fd >= 0) {
-        bool guarded = !mi.shared && begin_cow_guard(src, size, src_prot);
+        bool guarded = uniform_src && !mi.shared && begin_cow_guard(src, size, src_prot);
         void* tmp = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (tmp != MAP_FAILED) {
           safe_copy_from_guest(tmp, src, size, idx);
@@ -1754,8 +1808,10 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
       } else {
         backing_size = e.size;
       }
-      // Pin file_id across lock drop so collect_unlocked() cannot unlink mem-<file_id> before open().
+      // Pin file_id across lock drop + mmap installation so collect_unlocked() cannot unlink
+      // or reclaim mem-<file_id> before the mapping is visible in /proc/<pid>/maps.
       __atomic_add_fetch(&g->entries[file_id].ports, 1, __ATOMIC_ACQ_REL);
+      ++g->entries[file_id].gen;
       file_pin.id = file_id;
     }
   }
@@ -1774,7 +1830,6 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   const bool use_private = copy || e.immutable;
   const bool need_grow = e.backing == 0 && file_off + len > backing_size;
   int fd = fd_for(file_id, /*rdonly=*/use_private && !need_grow);
-  file_pin.release();
   if (fd < 0) return 4;
   // The mapping may reach past the object's end (rounded sizes, offsets into it): grow
   // the file so those pages read as zeros instead of raising SIGBUS.
