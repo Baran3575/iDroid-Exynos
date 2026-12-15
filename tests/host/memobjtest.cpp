@@ -66,7 +66,9 @@ const char* shm_dir() { return g_shm_dir; }
 }  // namespace path
 
 namespace proc {
+static int (*g_host_pids_hook)(int32_t* out, int cap) = nullptr;
 int host_pids(int32_t* out, int cap) {
+  if (g_host_pids_hook) return g_host_pids_hook(out, cap);
   if (cap <= 0) return 0;
   out[0] = static_cast<int32_t>(getpid());
   return 1;
@@ -1160,7 +1162,10 @@ int main() {
     vm::release(dst2, len);
   }
 
-  // Mapping-handoff across zero-port backing retention + map_entry() keeps the backing alive.
+  // Mapping-handoff coordinated with collection: if collect_unlocked() snapshots a zero-port
+  // backing, then misses both owner and peer mappings during its unlocked /proc scan while a
+  // concurrent handoff reacquires and maps the backing, generation invalidation + FilePin must
+  // keep the backing registered and reopenable.
   {
     constexpr size_t len = 2 * vm::kPage;
     uint64_t owner_va = 0x402300000ull;
@@ -1175,13 +1180,53 @@ int main() {
           "handoff: make_entry succeeds");
     uint64_t eid = 0;
     ipc::kobject_of(entry_port, &eid);
-    // Drop the entry port while owner_va remains mapped; then reacquire via make_entry and map_entry.
+    // Drop the entry port so eid is a zero-port collection candidate while owner_va stays mapped.
     memobj::port_gone(eid);
+
+    static pthread_barrier_t scan_bar;
+    static std::atomic<int> hook_calls{0};
+    pthread_barrier_init(&scan_bar, nullptr, 2);
+    hook_calls.store(0, std::memory_order_relaxed);
+    proc::g_host_pids_hook = [](int32_t*, int) -> int {
+      if (hook_calls.fetch_add(1, std::memory_order_acq_rel) == 0) {
+        pthread_barrier_wait(&scan_bar);
+        pthread_barrier_wait(&scan_bar);
+      }
+      // Return 0 pids so the collector misses both owner_va and peer_va mappings.
+      return 0;
+    };
+
+    // Launch a collector thread that allocates until it hits the collection threshold and pauses
+    // inside scan_mapped_entries().
+    pthread_t col_th;
+    auto col_fn = +[](void*) -> void* {
+      std::vector<uint64_t> tmp_eids;
+      for (int i = 0; i < 2500 && hook_calls.load(std::memory_order_acquire) == 0; ++i) {
+        uint64_t tsz = vm::kPage;
+        uint32_t tport = 0;
+        uint64_t tva = 0x402600000ull;
+        if (mmap(reinterpret_cast<void*>(tva), tsz, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED) {
+          if (memobj::make_entry(&tsz, tva, PROT_READ | PROT_WRITE, 0, &tport) == 0 && tport != 0) {
+            uint64_t teid = 0;
+            ipc::kobject_of(tport, &teid);
+            tmp_eids.push_back(teid);
+          }
+          vm::release(tva, tsz);
+        }
+      }
+      for (uint64_t teid : tmp_eids) memobj::port_gone(teid);
+      return nullptr;
+    };
+    pthread_create(&col_th, nullptr, col_fn, nullptr);
+    pthread_barrier_wait(&scan_bar);
+
+    // Collector has now snapshotted eid as a zero-port candidate. Perform the handoff now.
     uint32_t re_port = 0;
     made_size = len;
     check(memobj::make_entry(&made_size, owner_va, PROT_READ | PROT_WRITE, 0, &re_port) == 0 &&
               re_port != 0,
-          "handoff: reacquire backing via make_entry succeeds");
+          "handoff: reacquire backing via make_entry during collection succeeds");
     uint64_t re_eid = 0;
     ipc::kobject_of(re_port, &re_eid);
     uint64_t peer_va = 0x402400000ull;
@@ -1189,9 +1234,29 @@ int main() {
           "handoff: map_entry succeeds on reacquired backing");
     memobj::port_gone(re_eid);
     vm::release(owner_va, len);
-    check(*reinterpret_cast<volatile uint8_t*>(peer_va) == 0x5a,
-          "handoff: peer mapping retains valid backing data after owner unmap");
+
+    // Let the collector finish its scan (with 0 mapped pids) and attempt reclamation.
+    pthread_barrier_wait(&scan_bar);
+    pthread_join(col_th, nullptr);
+    proc::g_host_pids_hook = nullptr;
+    pthread_barrier_destroy(&scan_bar);
+
+    // Verify eid stayed registered and its backing file can still be reopened via peer_va.
+    uint32_t reopen_port = 0;
+    uint64_t reopen_size = len;
+    check(memobj::make_entry(&reopen_size, peer_va, PROT_READ | PROT_WRITE, 0, &reopen_port) == 0 &&
+              reopen_port != 0,
+          "handoff: backing remains registered and reopenable after missed-map collection");
+    uint64_t reopen_eid = 0;
+    ipc::kobject_of(reopen_port, &reopen_eid);
+    uint64_t peer2_va = 0x402700000ull;
+    check(memobj::map_entry(reopen_eid, &peer2_va, len, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
+          "handoff: reopened backing maps cleanly after collection");
+    check(*reinterpret_cast<volatile uint8_t*>(peer2_va) == 0x5a,
+          "handoff: reopened mapping preserves original backing data");
+    memobj::port_gone(reopen_eid);
     vm::release(peer_va, len);
+    vm::release(peer2_va, len);
   }
 
   cleanup_dir(path::g_shm_dir);

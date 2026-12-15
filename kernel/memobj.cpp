@@ -78,6 +78,7 @@ struct Table {
   int32_t collect_at;  // collect when `used` reaches this
   int32_t collect_owner_pid;
   int64_t collect_started_ns;
+  uint64_t collect_token;
   uint64_t remote_cursor;
   int32_t remote_hint;
   Entry entries[kEntries];
@@ -331,7 +332,7 @@ bool scan_mapped_entries(bool (&mapped)[kEntries]) {
 
 // Frees the entries that no port names and no process maps, scanning /proc/<pid>/maps outside
 // the global cross-process g->lock.
-void collect_unlocked() {
+void collect_unlocked(uint64_t claim_token = 0) {
   bool cand[kEntries] = {};
   uint32_t cand_gen[kEntries] = {};
   {
@@ -348,7 +349,6 @@ void collect_unlocked() {
   const bool complete = scan_mapped_entries(mapped);
   int freed = 0;
   int used = 0;
-  const int32_t self = static_cast<int32_t>(getpid());
   {
     shm::Hold h(g->lock);
     if (complete) {
@@ -370,29 +370,30 @@ void collect_unlocked() {
     // Next time when as many again have been made (a scan reads every process's maps).
     g->collect_at = g->used * 2 < 1024 ? 1024 : g->used * 2;
     if (g->collect_at > kEntries - 64) g->collect_at = kEntries - 64;
-    if (g->collect_owner_pid == self) g->collect_owner_pid = 0;
+    if (claim_token != 0 && g->collect_token == claim_token) g->collect_owner_pid = 0;
     used = g->used;
   }
   ILOG(kVm, "memory entries: %d freed, %d in use%s", freed, used, complete ? "" : " (a process could not be read)");
 }
 
-bool claim_threshold_collect() {
+uint64_t claim_threshold_collect() {
   struct timespec ts {};
   clock_gettime(CLOCK_MONOTONIC, &ts);
   const int64_t now_ns = static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
   const int32_t self = static_cast<int32_t>(getpid());
   shm::Hold h(g->lock);
   if (g->collect_at == 0) g->collect_at = 1024;
-  if (g->used < g->collect_at) return false;
+  if (g->used < g->collect_at) return 0;
   const int32_t owner = g->collect_owner_pid;
-  if (owner != 0 && owner != self &&
+  if (owner != 0 &&
       (kill(owner, 0) == 0 || errno == EPERM) &&
       now_ns - g->collect_started_ns < 500000000LL) {
-    return false;
+    return 0;
   }
   g->collect_owner_pid = self;
   g->collect_started_ns = now_ns;
-  return true;
+  if (++g->collect_token == 0) ++g->collect_token;
+  return g->collect_token;
 }
 
 // One more port names entry i. False if there is no such entry (any more).
@@ -536,7 +537,7 @@ bool publish_split_remote(int target_task, int32_t eid, int32_t prot, uint64_t a
 int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger::kNone) {
   if (g->collect_at && g->used >= g->collect_at) {
     reclaim_dead_remote();
-    if (claim_threshold_collect()) collect_unlocked();
+    if (uint64_t tok = claim_threshold_collect()) collect_unlocked(tok);
   }
   int idx = -1;
   for (int pass = 0; pass < 2 && idx < 0; ++pass) {
@@ -1022,7 +1023,9 @@ int new_view(int backing_id, uint64_t base_off, uint64_t len, int imm_filter) {
     if (g->collect_at == 0) g->collect_at = 1024;
     need_collect = g->used >= g->collect_at;
   }
-  if (need_collect && claim_threshold_collect()) collect_unlocked();
+  if (need_collect) {
+    if (uint64_t tok = claim_threshold_collect()) collect_unlocked(tok);
+  }
   int idx = -1;
   for (int pass = 0; pass < 2 && idx < 0; ++pass) {
     if (pass == 1) collect_unlocked();
