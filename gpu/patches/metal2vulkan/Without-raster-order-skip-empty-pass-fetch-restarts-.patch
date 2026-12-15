@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Baran Yilmaz <gereksiz343575@gmail.com>
+Date: Tue, 15 Dec 2026 19:02:07 +0300
+Subject: [PATCH] Without raster order, skip empty-pass fetch restarts and keep
+ single-triangle tails
+
+Skip restarting an empty rendering instance in order_fetch_split() when
+!drew_here, and preserve fetch_split_tail across single-triangle
+(vertex_count == 3 / index_count == 3) separate_fetch_triangles draws.
+
+Upstream-Status: Pending
+Signed-off-by: Baran Yilmaz <gereksiz343575@gmail.com>
+---
+ .../src/render_encoder.rs                     | 90 ++++++++++++-------
+ .../metal2vulkan-runtime/src/tests/fetch.rs   | 49 ++++++++++
+ 2 files changed, 107 insertions(+), 32 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index efd2b98b6718e8f68ea3d1aca6b94d4dddd0bd43..7123a9449efd6e010f71171cc3d72a0fd3a31a51 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3315,7 +3315,13 @@ impl RenderCommandEncoder {
+         if self.drew {
+             self.shadowed.iter_mut().for_each(Shadowed::barrier);
+         }
+-        if tail && self.drew_here {
++        if !self.drew_here {
++            // Nothing has been drawn in this rendering instance yet: in_place_ordered() will emit
++            // the BY_REGION load-to-read barrier (in_place_first_pending is true) without ending
++            // and restarting an empty render pass.
++            return Ok(());
++        }
++        if tail {
+             self.pixel_owed = true;
+             if let Some(building) = self.building.as_mut() {
+                 building.count(Metric::FetchRestartsSkipped);
+@@ -4274,6 +4280,16 @@ impl RenderCommandEncoder {
+         (topology, restart): (vk::PrimitiveTopology, bool),
+         call: Call<'_>,
+         instances: Option<[u32; 2]>,
++    ) -> Result<(), Error> {
++        self.draw_one((topology, restart), call, instances, true)
++    }
++
++    fn draw_one(
++        &mut self,
++        (topology, restart): (vk::PrimitiveTopology, bool),
++        call: Call<'_>,
++        instances: Option<[u32; 2]>,
++        split_fetch: bool,
+     ) -> Result<(), Error> {
+         // Whether the draw before this one was a split framebuffer-fetch draw; any draw
+         // ends that, and a split one sets it again once its triangles are recorded.
+@@ -4414,26 +4430,31 @@ impl RenderCommandEncoder {
+             && !draws.reads_primitive_id
+             && !draws.writes_memory
+             && draws.stencil_bit.is_none();
+-        if separate_fetch_triangles {
++        if split_fetch && separate_fetch_triangles {
+             match call {
+                 Call::Direct {
+                     vertex_start,
+                     vertex_count,
+                 } if !draws.reads_draw_bases
+-                    && vertex_count > 3
++                    && vertex_count >= 3
+                     && vertex_count.is_multiple_of(3)
+                     && vertex_start.checked_add(vertex_count).is_some() =>
+                 {
+-                    self.order_fetch_split(fetch_split_tail)?;
+-                    for offset in (0..vertex_count).step_by(3) {
+-                        self.draw(
+-                            (topology, restart),
+-                            Call::Direct {
+-                                vertex_start: vertex_start + offset,
+-                                vertex_count: 3,
+-                            },
+-                            instances,
+-                        )?;
++                    if vertex_count == 3 {
++                        self.draw_one((topology, restart), call, instances, false)?;
++                    } else {
++                        self.order_fetch_split(fetch_split_tail)?;
++                        for offset in (0..vertex_count).step_by(3) {
++                            self.draw_one(
++                                (topology, restart),
++                                Call::Direct {
++                                    vertex_start: vertex_start + offset,
++                                    vertex_count: 3,
++                                },
++                                instances,
++                                false,
++                            )?;
++                        }
+                     }
+                     self.fetch_split_tail = true;
+                     return Ok(());
+@@ -4442,26 +4463,31 @@ impl RenderCommandEncoder {
+                     index_count,
+                     indices,
+                     base_vertex,
+-                } if index_count > 3 && index_count.is_multiple_of(3) => {
+-                    let size = match indices.index_type {
+-                        IndexType::UInt16 => 2,
+-                        IndexType::UInt32 => 4,
+-                    };
+-                    self.order_fetch_split(fetch_split_tail)?;
+-                    for offset in (0..index_count).step_by(3) {
+-                        let indices = IndexBuffer {
+-                            offset: indices.offset + u64::from(offset) * size,
+-                            ..indices
++                } if index_count >= 3 && index_count.is_multiple_of(3) => {
++                    if index_count == 3 {
++                        self.draw_one((topology, restart), call, instances, false)?;
++                    } else {
++                        self.order_fetch_split(fetch_split_tail)?;
++                        let size = match indices.index_type {
++                            IndexType::UInt16 => 2,
++                            IndexType::UInt32 => 4,
+                         };
+-                        self.draw(
+-                            (topology, restart),
+-                            Call::Indexed {
+-                                index_count: 3,
+-                                indices,
+-                                base_vertex,
+-                            },
+-                            instances,
+-                        )?;
++                        for offset in (0..index_count).step_by(3) {
++                            let indices = IndexBuffer {
++                                offset: indices.offset + u64::from(offset) * size,
++                                ..indices
++                            };
++                            self.draw_one(
++                                (topology, restart),
++                                Call::Indexed {
++                                    index_count: 3,
++                                    indices,
++                                    base_vertex,
++                                },
++                                instances,
++                                false,
++                            )?;
++                        }
+                     }
+                     self.fetch_split_tail = true;
+                     return Ok(());
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index 49988aaeba63a5de43fcffe90e05781414f50603..82fa5427336d6b63d0598fc1c449d1dfb4f051d5 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -406,7 +406,56 @@ pub(crate) mod on_device {
+                 "{name}: both draws see every earlier write"
+             );
+ 
++            // Single-triangle direct and indexed fetch draws between split draws preserve
++            // fetch_split_tail without restarting or inflating fetch_restarts_skipped.
+             let mut buffers = Buffers::new(&device);
++            let whole = [-1.0f32, -1.0, 3.0, -1.0, -1.0, 3.0];
++            let positions = buffers.of(&device, &floats(&whole.repeat(2)));
++            let colors_buf = buffers.of(&device, &floats(&vec![0.0; 24]));
++            let idx_bytes: Vec<u8> = [0u16, 1, 2].into_iter().flat_map(u16::to_le_bytes).collect();
++            let idx = buffers.of(&device, &idx_bytes);
++            let upload = queue.command_buffer().expect("a command buffer");
++            (upload.record_for_test(&[], |_, _| {})).expect("upload");
++            run(name, &upload);
++            settled(&device);
++            let m_before = counters.metrics();
++            let mut rp = RenderPassDescriptor::default();
++            rp.color_attachments[0].texture = Some(color.clone());
++            rp.color_attachments[0].load_action = LoadAction::Clear;
++            rp.color_attachments[0].clear_color = clear;
++            let cb = queue.command_buffer().expect("a command buffer");
++            let mut enc = cb.render_command_encoder(&rp).expect("encoder");
++            enc.set_vertex_buffer(Some(&positions), 0, 0).expect("pos");
++            enc.set_vertex_buffer(Some(&colors_buf), 0, 1).expect("col");
++            enc.set_render_pipeline_state(&state).expect("pso");
++            enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0).expect("split 1");
++            enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0).expect("single direct");
++            enc.draw_indexed_primitives(
++                PrimitiveType::Triangle,
++                3,
++                IndexClass::UInt16,
++                &idx,
++                0,
++                1,
++                0,
++                0,
++            )
++            .expect("single indexed");
++            enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0).expect("split 2");
++            enc.end_encoding();
++            run(name, &cb);
++            let m_after = counters.metrics();
++            assert_eq!(
++                m_after.rendering_interrupts - m_before.rendering_interrupts,
++                counted.interrupts,
++                "{name}: single-triangle draws between splits cause no extra restart"
++            );
++            assert_eq!(
++                m_after.fetch_restarts_skipped - m_before.fetch_restarts_skipped,
++                1,
++                "{name}: only the second multi-triangle split skips a restart"
++            );
++
+             let visibility = buffers.of(&device, &[0; 8]);
+             let (drew, counted) = pass_with_triangles(
+                 (name, &device, &queue),
