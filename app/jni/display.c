@@ -1014,10 +1014,17 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, j
   (void)env;
   (void)cls;
   pthread_mutex_lock(&g_lock);
+  int32_t transform = transform_for_quarter_turns(quarter_turns);
+  bool shown = on != JNI_FALSE;
+  if (left == g_left && top == g_top && width == g_width && height == g_height &&
+      transform == g_transform && shown == g_shown) {
+    pthread_mutex_unlock(&g_lock);
+    return;
+  }
   g_left = left, g_top = top, g_width = width, g_height = height;
-  g_transform = transform_for_quarter_turns(quarter_turns);
-  g_shown = on;
-  if (!on) pace(0, 0, 0);
+  g_transform = transform;
+  g_shown = shown;
+  if (!shown) pace(0, 0, 0);
   if (g_layer) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     if (g_on_screen && g_width > 0 && g_height > 0) {

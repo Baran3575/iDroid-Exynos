@@ -409,12 +409,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         });
     }
 
+    private int lastSyncW = -1, lastSyncH = -1, lastSyncQuarterTurns = -1;
+
     /** Recomputes orientation from Android's Display and syncs layer transform + guest HID orientation. */
     void syncRotation() {
         if (watch || mac) return;
         int w = getWidth(), h = getHeight();
         int q = updateQuarterTurns(w, h);
         if (w > 0 && h > 0) {
+            if (w == lastSyncW && h == lastSyncH && q == lastSyncQuarterTurns) return;
+            lastSyncW = w;
+            lastSyncH = h;
+            lastSyncQuarterTurns = q;
             // Apply immediately for the current bounds (handles split-screen/PiP and 180-degree
             // flips where view dimensions stay unchanged). If Android still has a resize pending,
             // schedule a coalesced follow-up pass once layout settles.
