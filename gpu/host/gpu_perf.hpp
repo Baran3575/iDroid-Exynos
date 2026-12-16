@@ -224,6 +224,10 @@ class GpuPerf {
   bool has_p_cores() const { return plan_.has_p_cores; }
   const std::vector<int>& p_cpus() const { return plan_.cpus; }
   bool has_pending_scan() const { return pending_scan_.load(std::memory_order_relaxed); }
+  bool scan_due(uint64_t now_ns) const {
+    return pending_scan_.load(std::memory_order_relaxed) &&
+           now_ns >= next_scan_ns_.load(std::memory_order_relaxed);
+  }
 
   // Which of a placement's two calls a thread refused, and with what errno.
   struct Refusal {
@@ -260,9 +264,19 @@ class GpuPerf {
         !placed_at_.time_since_epoch().count() || now - placed_at_ >= std::chrono::milliseconds(500);
     if (!cooled_down && !allowed_changed) {
       pending_scan_.store(true, std::memory_order_relaxed);
+      const auto remain = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              placed_at_ + std::chrono::milliseconds(500) - now)
+                              .count();
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      const uint64_t mono_ns =
+          static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+      next_scan_ns_.store(mono_ns + static_cast<uint64_t>(std::max<int64_t>(0, remain)),
+                          std::memory_order_relaxed);
       return;
     }
     pending_scan_.store(false, std::memory_order_relaxed);
+    next_scan_ns_.store(0, std::memory_order_relaxed);
     placed_at_ = now;
     std::unordered_set<int32_t> live;
     for (const Thread& t : seams_.threads()) {
@@ -532,6 +546,7 @@ class GpuPerf {
   bool planned_ = false;
   std::vector<int> last_allowed_;  // under lock: sorted allowed CPUs from the last plan
   std::atomic<bool> pending_scan_{false};
+  std::atomic<uint64_t> next_scan_ns_{0};
   int nice_refusals_ = 0;      // under lock: what a refusal of each call has said, three times each
   int affinity_refusals_ = 0;
   // Under lock: each thread already given render priority, by the name it had: a thread whose TID

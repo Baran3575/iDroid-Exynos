@@ -508,9 +508,9 @@ class Host {
     }
   };
 
-  // Boost a newly spawned gpu-client-* thread onto performance cores immediately.
-  void boost_client_thread() {
-    perf_.boost_tid(static_cast<int32_t>(syscall(SYS_gettid)), -8, true);
+  // Place a newly spawned gpu-client-* thread onto performance cores immediately.
+  void boost_client_thread(const char* name) {
+    perf_.place_thread(static_cast<int32_t>(syscall(SYS_gettid)), name);
   }
 
   // One connection, to its end.
@@ -3451,7 +3451,7 @@ class Host {
       // drift after cpuset resets, and complete any deferred scan once the 500 ms cooldown elapses.
       static std::atomic<uint64_t> last_placement_ns{0};
       uint64_t prev = last_placement_ns.load(std::memory_order_relaxed);
-      if (perf_.has_pending_scan() ||
+      if (perf_.scan_due(now) ||
           (now - prev >= 2000000000ull &&
            last_placement_ns.compare_exchange_strong(prev, now, std::memory_order_relaxed)))
         perf_.apply_placement();
@@ -3889,7 +3889,7 @@ int main(int argc, char** argv) {
       char name[16];
       snprintf(name, sizeof name, "gpu-client-%u", id);
       pthread_setname_np(pthread_self(), name);
-      host.boost_client_thread();
+      host.boost_client_thread(name);
       host.serve(fd);
     }).detach();
   }

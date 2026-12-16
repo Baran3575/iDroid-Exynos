@@ -541,6 +541,28 @@ void test_live_tid_retry_on_transient_exit() {
   }
 }
 
+void test_concurrent_rename_during_adpf_selection() {
+  static int calls = 0;
+  calls = 0;
+  Fake fake;
+  g = &fake;
+  // 33 threads initially qualify (> kMaxSessionThreads = 32), triggering preferred() ranking.
+  // If thread_kind were called twice, threads 1001..1005 would flip to kLibrary on the second pass
+  // and shrink ranked below 32. Single-pass classification keeps 32 valid entries.
+  for (int i = 0; i < 33; ++i) fake.threads.push_back(1000 + i);
+  auto seams = test_seams();
+  seams.thread_kind = [](int32_t tid) {
+    ++calls;
+    if (calls > 33 && tid >= 1001 && tid <= 1005) return FrameHint::ThreadKind::kLibrary;
+    return FrameHint::ThreadKind::kHost;
+  };
+  FrameHint hint(seam_say, seams, &fake);
+  second(hint);
+  check(calls == 33, "thread_kind is queried once per thread per scan");
+  check(fake.asked.size() == 1 && fake.asked[0] == 32 && fake.made[0].size() == 32,
+        "ADPF session count matches ranked threads with no out-of-bounds read");
+}
+
 }  // namespace
 
 int main() {
@@ -561,6 +583,7 @@ int main() {
   test_decoder_name();
   test_library_threads_excluded_at_all_counts();
   test_live_tid_retry_on_transient_exit();
+  test_concurrent_rename_during_adpf_selection();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;
