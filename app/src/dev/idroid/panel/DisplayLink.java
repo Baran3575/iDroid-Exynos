@@ -125,7 +125,23 @@ final class DisplayLink {
         if (view != owner || Build.VERSION.SDK_INT < 31) return;
         Display d = view.getDisplay();
         float hz = d == null ? 0 : d.getRefreshRate();
-        setPacing(ScrollPacing.dragWaitNanos(guestHz, hz), ScrollPacing.STOPPED_MS * 1_000_000L, true);
+        float supported = hz;
+        if (d != null && guestHz >= 90) {
+            Display.Mode now = d.getMode();
+            if (now != null) {
+                for (Display.Mode m : d.getSupportedModes()) {
+                    if (m.getPhysicalWidth() == now.getPhysicalWidth()
+                            && m.getPhysicalHeight() == now.getPhysicalHeight()
+                            && Math.abs(m.getRefreshRate() - guestHz) < 1) {
+                        supported = m.getRefreshRate();
+                        break;
+                    }
+                }
+            }
+        }
+        android.os.PowerManager pm = view.getContext().getSystemService(android.os.PowerManager.class);
+        boolean saver = pm != null && pm.isPowerSaveMode();
+        setPacing(ScrollPacing.dragWaitNanos(guestHz, hz, supported, saver), ScrollPacing.STOPPED_MS * 1_000_000L, true);
     }
 
     /** No end-of-scroll event on the link. Cover the fast part after a flick. */

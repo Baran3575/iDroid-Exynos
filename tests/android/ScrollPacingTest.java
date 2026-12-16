@@ -12,6 +12,13 @@ public final class ScrollPacingTest {
         }
         if (ScrollPacing.dragWaitNanos(60, 60) != 0 || ScrollPacing.dragWaitNanos(144, 120) != 0)
             throw new AssertionError();
+        // Adaptive 120 Hz panel idling at 60 Hz keeps drag pacing active unless battery saver is on.
+        if (ScrollPacing.dragWaitNanos(120, 60f, 120f, false) != Math.round(1e9 / 120f))
+            throw new AssertionError("adaptive 120 Hz");
+        if (ScrollPacing.dragWaitNanos(120, 60f, 120f, true) != 0)
+            throw new AssertionError("battery saver");
+        if (ScrollPacing.dragWaitNanos(120, 60f, 60f, false) != 0)
+            throw new AssertionError("60 Hz only");
 
         ScrollPacing s = new ScrollPacing();
         s.down(20, 50, 10);
