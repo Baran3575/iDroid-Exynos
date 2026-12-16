@@ -79,6 +79,10 @@ class FrameHint {
   using MaxThreads = int (*)(void* manager);
   using NotifyWorkloadIncrease = int (*)(void* session, bool cpu, bool gpu, const char* debug_name);
   using PreferredRate = int64_t (*)(void* manager);
+  using WorkDurationCreate = void* (*)();
+  using WorkDurationRelease = void (*)(void* work_duration);
+  using WorkDurationSetInt64 = void (*)(void* work_duration, int64_t value);
+  using ReportActual2 = int (*)(void* session, void* work_duration);
 
  public:
   // What a thread is, for the fallback ranking: the window that draws the frame, a core
@@ -121,6 +125,14 @@ class FrameHint {
     MaxThreads max_threads = nullptr;
     NotifyWorkloadIncrease notify_workload_increase = nullptr;
     PreferredRate preferred_rate = nullptr;  // negative where the power HAL has no sessions
+    // API 35+: split CPU/GPU actual work duration reporting.
+    WorkDurationCreate work_duration_create = nullptr;
+    WorkDurationRelease work_duration_release = nullptr;
+    WorkDurationSetInt64 work_duration_set_start = nullptr;
+    WorkDurationSetInt64 work_duration_set_total = nullptr;
+    WorkDurationSetInt64 work_duration_set_cpu = nullptr;
+    WorkDurationSetInt64 work_duration_set_gpu = nullptr;
+    ReportActual2 report2 = nullptr;
   };
 
   // `say` writes a line of the host's log.
@@ -136,8 +148,12 @@ class FrameHint {
   // A present against a refresh of `period_ns`: `actual_ns` after the compositor's swap for a
   // frame the window drew (`drawn`), or the elapsed time until the present wait timed out. Both
   // durations reach the hint service; only confirmed draws are logged as swap-to-picture times.
+  // When `cpu_ns` and `gpu_ns` are non-negative and API 35 AWorkDuration symbols are available,
+  // report separate total, CPU, and GPU durations via APerformanceHint_reportActualWorkDuration2;
+  // otherwise fall back to scalar APerformanceHint_reportActualWorkDuration.
   // Nothing for a time of none, or one a second or more (a guest that stood still, not a frame).
-  void report(int64_t actual_ns, int64_t period_ns, bool drawn = true) {
+  void report(int64_t actual_ns, int64_t period_ns, bool drawn = true,
+              int64_t cpu_ns = -1, int64_t gpu_ns = -1, int64_t work_period_start_ns = 0) {
     if (actual_ns <= 0 || period_ns <= 0 || actual_ns >= kSecondNs) return;
     std::lock_guard<std::mutex> hold(lock_);
     if (unsupported_ || !load()) return;
@@ -154,7 +170,8 @@ class FrameHint {
         seams_.notify_workload_increase(session_, true, true, "idroid-resume");
     }
     last_report_at_ = now;
-    seams_.report(session_, reported_ns);
+    if (!report_split_locked(reported_ns, cpu_ns, gpu_ns, work_period_start_ns))
+      seams_.report(session_, reported_ns);
     note(now, actual_ns, drawn);
   }
 
@@ -218,6 +235,21 @@ class FrameHint {
     seams_.set_threads = reinterpret_cast<SetThreads>(dlsym(lib, "APerformanceHint_setThreads"));
     seams_.preferred_rate =
         reinterpret_cast<PreferredRate>(dlsym(lib, "APerformanceHint_getPreferredUpdateRateNanos"));
+    // Introduced in API 35.
+    seams_.work_duration_create =
+        reinterpret_cast<WorkDurationCreate>(dlsym(lib, "AWorkDuration_create"));
+    seams_.work_duration_release =
+        reinterpret_cast<WorkDurationRelease>(dlsym(lib, "AWorkDuration_release"));
+    seams_.work_duration_set_start = reinterpret_cast<WorkDurationSetInt64>(
+        dlsym(lib, "AWorkDuration_setWorkPeriodStartTimestampNanos"));
+    seams_.work_duration_set_total = reinterpret_cast<WorkDurationSetInt64>(
+        dlsym(lib, "AWorkDuration_setActualTotalDurationNanos"));
+    seams_.work_duration_set_cpu = reinterpret_cast<WorkDurationSetInt64>(
+        dlsym(lib, "AWorkDuration_setActualCpuDurationNanos"));
+    seams_.work_duration_set_gpu = reinterpret_cast<WorkDurationSetInt64>(
+        dlsym(lib, "AWorkDuration_setActualGpuDurationNanos"));
+    seams_.report2 =
+        reinterpret_cast<ReportActual2>(dlsym(lib, "APerformanceHint_reportActualWorkDuration2"));
     // Introduced in API 36.
     seams_.max_threads =
         reinterpret_cast<MaxThreads>(dlsym(lib, "APerformanceHint_getMaxGraphicsPipelineThreadsCount"));
@@ -254,17 +286,51 @@ class FrameHint {
     return tids;
   }
 
-  // Rank threads only on fallback: the thread reporting the frame, the window thread that
-  // draws it, the core translation/display threads, the frame-critical vGPU threads, the host's
-  // other threads, then the library's background workers. Within each group keep current members
-  // ahead of new arrivals, so a new thread of a tier can replace a lower tier without displacing a
-  // peer.
-  std::vector<int32_t> preferred() const {
+  bool report_split_locked(int64_t total_ns, int64_t cpu_ns, int64_t gpu_ns,
+                           int64_t work_period_start_ns) const {
+    if (cpu_ns < 0 || gpu_ns < 0) return false;
+    if (!seams_.report2 || !seams_.work_duration_create || !seams_.work_duration_release ||
+        !seams_.work_duration_set_total || !seams_.work_duration_set_cpu ||
+        !seams_.work_duration_set_gpu)
+      return false;
+    void* wd = seams_.work_duration_create();
+    if (!wd) return false;
+    int64_t reported_cpu = std::max<int64_t>(0, std::min(cpu_ns, total_ns));
+    int64_t reported_gpu = std::max<int64_t>(0, std::min(gpu_ns, total_ns));
+    if (reported_cpu == 0 && reported_gpu == 0) reported_cpu = total_ns;
+    if (seams_.work_duration_set_start && work_period_start_ns > 0)
+      seams_.work_duration_set_start(wd, work_period_start_ns);
+    seams_.work_duration_set_total(wd, total_ns);
+    seams_.work_duration_set_cpu(wd, reported_cpu);
+    seams_.work_duration_set_gpu(wd, reported_gpu);
+    const int rc = seams_.report2(session_, wd);
+    seams_.work_duration_release(wd);
+    return rc == 0;
+  }
+
+  // Eligible threads for an ADPF session: excludes ThreadKind::kLibrary background workers
+  // (shader compile pool, age timers) at every thread count.
+  std::vector<int32_t> filter_eligible(const std::vector<int32_t>& source) const {
+    std::vector<int32_t> eligible;
+    eligible.reserve(source.size());
+    const int32_t self = seams_.self();
+    for (int32_t tid : source) {
+      if (tid == self || seams_.thread_kind(tid) != ThreadKind::kLibrary)
+        eligible.push_back(tid);
+    }
+    return eligible;
+  }
+
+  // Rank eligible threads (excluding kLibrary): the thread reporting the frame, the window thread
+  // that draws it, the core translation/display threads, the frame-critical vGPU threads, then
+  // the host's other threads. Within each group keep current members ahead of new arrivals, so a
+  // new thread of a tier can replace a lower tier without displacing a peer.
+  std::vector<int32_t> preferred(const std::vector<int32_t>& eligible) const {
     std::vector<int32_t> held_window, fresh_window, held_frame, fresh_frame, held_vgpu,
-        fresh_vgpu, held_host, fresh_host, held_library, fresh_library;
+        fresh_vgpu, held_host, fresh_host;
     std::vector<int32_t> chosen;
     const int32_t self = seams_.self();
-    for (int32_t tid : all_) {
+    for (int32_t tid : eligible) {
       if (tid == self) {
         chosen.push_back(tid);
         continue;
@@ -282,8 +348,7 @@ class FrameHint {
           list = held ? &held_vgpu : &fresh_vgpu;
           break;
         case ThreadKind::kLibrary:
-          list = held ? &held_library : &fresh_library;
-          break;
+          continue;
         case ThreadKind::kHost:
           list = held ? &held_host : &fresh_host;
           break;
@@ -291,7 +356,7 @@ class FrameHint {
       list->push_back(tid);
     }
     for (const auto* list : {&held_window, &fresh_window, &held_frame, &fresh_frame, &held_vgpu,
-                             &fresh_vgpu, &held_host, &fresh_host, &held_library, &fresh_library})
+                             &fresh_vgpu, &held_host, &fresh_host})
       chosen.insert(chosen.end(), list->begin(), list->end());
     return chosen;
   }
@@ -311,27 +376,54 @@ class FrameHint {
     return true;
   }
 
+  bool matches_current_session(const std::vector<int32_t>& eligible) const {
+    if (!session_) return false;
+    std::vector<int32_t> sorted = eligible;
+    std::sort(sorted.begin(), sorted.end());
+    return sorted == tids_;
+  }
+
   void update_threads(int64_t now) {
     threads_at_ = now;
     auto all = seams_.threads();
     if (all.empty() || all == all_) return;
     all_ = std::move(all);
-    if (session_ && all_ == tids_) return;
+    std::vector<int32_t> eligible = filter_eligible(all_);
+    if (eligible.empty() || matches_current_session(eligible)) return;
     if (session_ && !seams_.set_threads) {
       seams_.close(session_);
       session_ = nullptr;
     }
 
-    size_t n = all_.size();
+    auto try_initial = [&](const std::vector<int32_t>& src, std::vector<int32_t>& ranked,
+                           size_t& n) -> bool {
+      ranked.clear();
+      n = src.size();
+      if (n > kMaxSessionThreads) {
+        ranked = preferred(src);
+        n = kMaxSessionThreads;
+        return try_threads(ranked, n);
+      }
+      return try_threads(src, n);
+    };
+
+    size_t n = 0;
     std::vector<int32_t> ranked;
-    if (n > kMaxSessionThreads) {
-      ranked = preferred();
-      n = kMaxSessionThreads;
-      if (try_threads(ranked, n)) return;
-    } else if (try_threads(all_, n)) return;
+    if (try_initial(eligible, ranked, n)) return;
+
+    // A transient thread exit between /proc/self/task scan and create/setThreads can cause
+    // EINVAL. Re-read live TIDs once and retry the filtered set before shrinking the session.
+    auto fresh = seams_.threads();
+    if (!fresh.empty() && fresh != all_) {
+      all_ = std::move(fresh);
+      eligible = filter_eligible(all_);
+      if (eligible.empty() || matches_current_session(eligible)) return;
+      if (try_initial(eligible, ranked, n)) return;
+    }
+
     const size_t first = n;  // the largest count actually handed over, for the refusal line
     if (n > 1) {
-      if (ranked.empty()) ranked = preferred();
+      if (ranked.empty()) ranked = preferred(eligible);
       const size_t cap = platform_limit();
       while (n > 1) {
         n = cap && cap < n ? cap : (n + 1) / 2;
