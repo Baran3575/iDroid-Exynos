@@ -48,3 +48,4 @@ Runtime-import-host-memory-non-coherently-on-PanVK-t.patch
 Without-raster-order-skip-empty-pass-fetch-restarts-.patch
 Without-raster-order-gate-fetch-split-restarts-to-Qu.patch
 Batch-non-overlapping-triangles-in-split-framebuffer.patch
+Runtime-omit-memoryless-stores-on-dynamic-rendering-.patch
