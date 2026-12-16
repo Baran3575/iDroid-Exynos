@@ -488,6 +488,11 @@ class Host {
     }
   };
 
+  // Place a newly spawned gpu-client-* thread onto performance cores immediately.
+  void boost_client_thread(const char* name) {
+    perf_.place_thread(static_cast<int32_t>(syscall(SYS_gettid)), name);
+  }
+
   // One connection, to its end.
   void serve(int fd) {
     bool display = false;
@@ -3409,12 +3414,13 @@ class Host {
       if (now > since_ns)
         frame_hint_.report(static_cast<int64_t>(now - since_ns), static_cast<int64_t>(period_ns),
                            drawn);
-      // Pick up lazily spawned frame/vGPU threads (rvg-lane-*, rvg-ring0-*) that appear
-      // after QueueCreate or within apply_placement()'s 500 ms cooldown.
+      // Pick up lazily spawned frame/vGPU threads (rvg-lane-*, rvg-ring0-*), repair affinity
+      // drift after cpuset resets, and complete any deferred scan once the 500 ms cooldown elapses.
       static std::atomic<uint64_t> last_placement_ns{0};
       uint64_t prev = last_placement_ns.load(std::memory_order_relaxed);
-      if (now - prev >= 2000000000ull &&
-          last_placement_ns.compare_exchange_strong(prev, now, std::memory_order_relaxed))
+      if (perf_.scan_due(now) ||
+          (now - prev >= 2000000000ull &&
+           last_placement_ns.compare_exchange_strong(prev, now, std::memory_order_relaxed)))
         perf_.apply_placement();
     }
     return kIOReturnSuccess;
@@ -3850,6 +3856,7 @@ int main(int argc, char** argv) {
       char name[16];
       snprintf(name, sizeof name, "gpu-client-%u", id);
       pthread_setname_np(pthread_self(), name);
+      host.boost_client_thread(name);
       host.serve(fd);
     }).detach();
   }
