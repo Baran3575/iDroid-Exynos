@@ -191,5 +191,17 @@ KS=build/debug.keystore
 [ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug -keyalg RSA \
   -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
 "$APKSIGNER" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$O/idroid.apk" "$O/aligned.apk"
+# Verify the signed APK's package ID and provider authorities match the fork identity.
+PKG_LINE="$("$BT/aapt2" dump badging "$O/idroid.apk" | head -n 1)"
+case "$PKG_LINE" in
+  "package: name='dev.idroid.exynos' "*) ;;
+  *) echo "build-apk.sh: unexpected APK package: $PKG_LINE" >&2; exit 1 ;;
+esac
+BAD_AUTH="$("$BT/aapt2" dump xmltree "$O/idroid.apk" --file AndroidManifest.xml | \
+  sed -n 's/.*:authorities([^)]*)="\([^"]*\)".*/\1/p' | grep -v '^dev\.idroid\.exynos\.' || true)"
+if [ -n "$BAD_AUTH" ]; then
+  echo "build-apk.sh: unexpected provider authority: $BAD_AUTH" >&2
+  exit 1
+fi
 ls -l "$O/idroid.apk"
 echo "build-apk.sh: version $VERSION_NAME ($VERSION_CODE)"

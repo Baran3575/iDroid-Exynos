@@ -36,7 +36,7 @@ import java.util.Locale;
  * (compareBuild), and the newer of the two is offered.
  */
 final class UpdateCheck {
-    static final String REPO = "tiann/iDroid";
+    static final String REPO = "Baran3575/iDroid-exynos";
     private static final String API = "https://api.github.com/repos/" + REPO + "/releases/";
     static final String BETA_TAG = "beta";  // the pre-release apk.yml keeps at the latest beta build
     private static final String PREFS = "update", SKIPPED = "skipped", LATER = "later-version", LATER_UNTIL = "later-until",
@@ -121,7 +121,7 @@ final class UpdateCheck {
             if (!beta) {
                 try {
                     Release latest = fetch("latest", false, current, chinese);
-                    if (compare(latest.version, current) > 0) newer = latest;
+                    if (compareBuild(latest.version, current) > 0) newer = latest;
                 } catch (Exception e) {
                     error = reason(e);
                 }
@@ -247,14 +247,19 @@ final class UpdateCheck {
                 }
             }
             String name = j.optString("name", tag);
-            String version = beta ? lastWord(name) : tag;
-            if (version.startsWith("v") || version.startsWith("V")) version = version.substring(1);
+            String version = stripTagPrefix(beta ? lastWord(name) : tag);
             if (beta && (version.isEmpty() || !Character.isDigit(version.charAt(0))))
                 throw new java.io.IOException("beta without a version: " + name);
             return new Release(version, name, notes(j.optString("body", ""), chinese), download, page, beta);
         } finally {
             h.disconnect();
         }
+    }
+
+    static String stripTagPrefix(String version) {
+        if (version.startsWith("r-") || version.startsWith("R-")) return version.substring(2);
+        if (version.startsWith("v") || version.startsWith("V")) return version.substring(1);
+        return version;
     }
 
     private static String lastWord(String s) {
