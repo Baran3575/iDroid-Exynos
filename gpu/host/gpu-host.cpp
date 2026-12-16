@@ -508,6 +508,11 @@ class Host {
     }
   };
 
+  // Boost a newly spawned gpu-client-* thread onto performance cores immediately.
+  void boost_client_thread() {
+    perf_.boost_tid(static_cast<int32_t>(syscall(SYS_gettid)), -8, true);
+  }
+
   // One connection, to its end.
   void serve(int fd) {
     bool display = false;
@@ -3421,6 +3426,13 @@ class Host {
     // Before the device has the present: its frame may come to the image reader at once, and
     // while the layer is hidden that drops it.
     display_out_->note_presented();
+    const auto monotonic_ns = []() -> uint64_t {
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+    };
+    const bool report_hint = since_ns && period_ns && g_frame_hint;
+    const uint64_t pre_present_ns = report_hint ? monotonic_ns() : 0;
     const uint64_t seqno = post_present(surface);
     auto pending = copies_.emplace(seqno, CopyState::kPending).first;
     copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs),
@@ -3435,19 +3447,24 @@ class Host {
       say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
           (unsigned long long)presents_not_drawn_.load());
     hold.unlock();
-    if (since_ns && period_ns && g_frame_hint) {
-      struct timespec ts;
-      clock_gettime(CLOCK_MONOTONIC, &ts);
-      const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
-      if (now > since_ns)
-        frame_hint_.report(static_cast<int64_t>(now - since_ns), static_cast<int64_t>(period_ns),
-                           drawn);
-      // Pick up lazily spawned frame/vGPU threads (rvg-lane-*, rvg-ring0-*) that appear
-      // after QueueCreate or within apply_placement()'s 500 ms cooldown.
+    if (report_hint) {
+      const uint64_t now = monotonic_ns();
+      if (now > since_ns) {
+        const int64_t total_ns = static_cast<int64_t>(now - since_ns);
+        const int64_t cpu_ns =
+            pre_present_ns > since_ns ? static_cast<int64_t>(pre_present_ns - since_ns) : 0;
+        const int64_t gpu_ns =
+            now > pre_present_ns ? static_cast<int64_t>(now - pre_present_ns) : 0;
+        frame_hint_.report(total_ns, static_cast<int64_t>(period_ns), drawn, cpu_ns, gpu_ns,
+                           static_cast<int64_t>(since_ns));
+      }
+      // Pick up lazily spawned frame/vGPU threads (rvg-lane-*, rvg-ring0-*), repair affinity
+      // drift after cpuset resets, and complete any deferred scan once the 500 ms cooldown elapses.
       static std::atomic<uint64_t> last_placement_ns{0};
       uint64_t prev = last_placement_ns.load(std::memory_order_relaxed);
-      if (now - prev >= 2000000000ull &&
-          last_placement_ns.compare_exchange_strong(prev, now, std::memory_order_relaxed))
+      if (perf_.has_pending_scan() ||
+          (now - prev >= 2000000000ull &&
+           last_placement_ns.compare_exchange_strong(prev, now, std::memory_order_relaxed)))
         perf_.apply_placement();
     }
     return kIOReturnSuccess;
@@ -3883,6 +3900,7 @@ int main(int argc, char** argv) {
       char name[16];
       snprintf(name, sizeof name, "gpu-client-%u", id);
       pthread_setname_np(pthread_self(), name);
+      host.boost_client_thread();
       host.serve(fd);
     }).detach();
   }
