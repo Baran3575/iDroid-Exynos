@@ -1,0 +1,250 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "google-labs-stitch[bot]"
+ <315546542+google-labs-stitch[bot]@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 13:48:54 +0000
+Subject: [PATCH] Without raster order, gate fetch-split restarts to Qualcomm
+ drivers
+
+Add Core::fetch_split_restarts (enabled for VK_DRIVER_ID_QUALCOMM_PROPRIETARY or when M2V_FETCH_SPLIT_RESTART is set to a non-zero value) to gate the full render-pass restart in order_fetch_split().
+
+Qualcomm Adreno 750 keeps its restart after ordinary draws so rounded corners and widget edges do not regress. Non-Qualcomm unordered drivers (such as Samsung Xclipse 940) instead set pixel_owed = true so in_place_ordered() emits a single in-pass BY_REGION barrier, keeping Shadowed::barrier calls intact when self.drew is true.
+
+Upstream-Status: Pending
+Signed-off-by: google-labs-stitch[bot] <315546542+google-labs-stitch[bot]@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     |  28 ++++-
+ .../src/render_encoder.rs                     |  21 ++--
+ .../metal2vulkan-runtime/src/tests/fetch.rs   | 113 ++++++++++++++++++
+ 3 files changed, 150 insertions(+), 12 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 0249c6c56b593d03d8cc0bb2c98219a9d466348a..6f305c389228c27ba90fc607452a0c150516e034 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -281,6 +281,11 @@ pub(crate) struct Core {
+     /// Whether the device needs the Adreno 840 FlexRender two-subpass own-inputs workaround
+     /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`).
+     pub(crate) adreno_two_subpasses: bool,
++    /// Whether splitting a framebuffer-fetch draw after an ordinary draw must end and restart
++    /// the rendering (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`, or diagnostic override
++    /// `M2V_FETCH_SPLIT_RESTART`). Non-Qualcomm unordered drivers (such as Samsung Xclipse 940)
++    /// order the split draw with an in-pass `BY_REGION` barrier instead.
++    pub(crate) fetch_split_restarts: bool,
+     /// Whether a command buffer binds sets 1 and 2 again before a draw or a dispatch recorded
+     /// after one of their elements was written (`Arrays::writes`): on Qualcomm's driver
+     /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`), whose commands read an update-after-bind set as it
+@@ -775,6 +780,19 @@ pub struct DeviceOptions {
+     pub(crate) queue_families: Option<fn(&mut [vk::QueueFamilyProperties])>,
+ }
+ 
++/// Whether `order_fetch_split()` restarts the render pass after an ordinary draw on a device
++/// without rasterization order: enabled on `VK_DRIVER_ID_QUALCOMM_PROPRIETARY` (Adreno 750) or
++/// when `M2V_FETCH_SPLIT_RESTART` is set to a value other than `"0"`.
++pub(crate) fn fetch_split_restarts_for(
++    driver_id: vk::DriverId,
++    env_override: Option<&std::ffi::OsStr>,
++) -> bool {
++    match env_override {
++        Some(value) => value != "0",
++        None => driver_id == vk::DriverId::QUALCOMM_PROPRIETARY,
++    }
++}
++
+ /// Takes a lock. A panic while another thread held it leaves what it guards usable (a queue, the
+ /// pool's lists, the claims), so the lock is taken whatever that thread left behind.
+ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+@@ -1189,17 +1207,22 @@ impl Device {
+         };
+         let qualcomm = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
+         let adreno_two_subpasses = qualcomm;
++        let fetch_split_restarts = fetch_split_restarts_for(
++            vulkan12.driver_id,
++            std::env::var_os("M2V_FETCH_SPLIT_RESTART").as_deref(),
++        );
+         let rebinds_arrays = qualcomm;
+         let driver_id = vulkan12.driver_id.as_raw();
+         if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
+             eprintln!(
+-                "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} tile_image_color_read={} raster_order={} adreno_two_subpasses={}",
++                "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} tile_image_color_read={} raster_order={} adreno_two_subpasses={} fetch_split_restarts={}",
+                 driver_id,
+                 driver_version,
+                 capabilities.feedback_loop,
+                 capabilities.tile_image_color_read,
+                 capabilities.raster_order,
+-                adreno_two_subpasses
++                adreno_two_subpasses,
++                fetch_split_restarts
+             );
+         }
+         // On aarch64 Android with a Mali driver, ARM's proprietary one or Mesa's PanVK, data
+@@ -1257,6 +1280,7 @@ impl Device {
+             device_local,
+             unified_memory,
+             adreno_two_subpasses,
++            fetch_split_restarts,
+             rebinds_arrays,
+             counters,
+             ticks,
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 7123a9449efd6e010f71171cc3d72a0fd3a31a51..3cffc9f472cfaee06026901bb32fd93f0ded140f 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3299,16 +3299,17 @@ impl RenderCommandEncoder {
+         Ok(())
+     }
+ 
+-    /// Restart before splitting a framebuffer-fetch draw. `ordered` clears `drew`, so first
+-    /// mark pending writes stale in case a fetched attachment uses a shadow.
++    /// Order a split framebuffer-fetch draw after earlier draws of this rendering instance.
++    /// `ordered` clears `drew`, so first mark pending writes stale in case a fetched attachment
++    /// uses a shadow.
+     ///
+-    /// No restart where the draw before this one, in this rendering instance, was itself a
+-    /// split framebuffer-fetch draw (`tail`): the in-pass barrier, which orders each split
+-    /// triangle's reads after the one before it, orders this draw's first triangle the same way.
+-    /// Each restart stores and loads every attachment over the whole render area, a tiler's
+-    /// costliest step, and Core Animation's material and blur layers draw one such draw after
+-    /// another (`Metrics::fetch_restarts_skipped` counts the restarts so left out). The first
+-    /// split of a rendering instance still orders the load.
++    /// On Qualcomm proprietary drivers (`fetch_split_restarts`, e.g. Adreno 750), a split fetch
++    /// draw after an ordinary draw still restarts the rendering to avoid black edges on rounded
++    /// corners and widget edges. On non-Qualcomm unordered drivers (such as Samsung Xclipse 940),
++    /// and whenever the draw before this one in this rendering instance was itself a split
++    /// framebuffer-fetch draw (`tail`), an in-pass `BY_REGION` barrier (`pixel_owed = true`)
++    /// orders the reads without storing and reloading every attachment over the whole render
++    /// area (`Metrics::fetch_restarts_skipped` counts the restarts so left out).
+     fn order_fetch_split(&mut self, tail: bool) -> Result<(), Error> {
+         // The first split must order the load even before the first draw has begun rendering.
+         self.rendering()?;
+@@ -3321,7 +3322,7 @@ impl RenderCommandEncoder {
+             // and restarting an empty render pass.
+             return Ok(());
+         }
+-        if tail {
++        if tail || !self.core.fetch_split_restarts {
+             self.pixel_owed = true;
+             if let Some(building) = self.building.as_mut() {
+                 building.count(Metric::FetchRestartsSkipped);
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index a95463db5d5d593af2009388978fea958e9b9201..6847d673025d420cdd7b626e3f79f8cc66a5bd9a 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -1714,4 +1714,117 @@ define <{ <4 x i32>, <4 x i32> }> @fetch_mixed(<4 x i32> %in_place, <4 x i32> %s
+             );
+         });
+     }
++
++    /// An ordinary draw followed by a multi-triangle fetch draw restarts the render pass only
++    /// when `Core::fetch_split_restarts` is set (Qualcomm Adreno 750 or `M2V_FETCH_SPLIT_RESTART`).
++    /// On non-Qualcomm unordered drivers, `order_fetch_split()` emits an in-pass `BY_REGION`
++    /// barrier instead, preserving exact pixel output with zero restarts.
++    #[test]
++    fn ordinary_draw_before_split_fetch_respects_fetch_split_restarts() {
++        let Some(vertex) = examples() else { return };
++        let Some(fetch_desc) = fetching("fragment_fetch", "fetch_ordered", PixelFormat::RGBA16Float)
++        else {
++            return;
++        };
++        let fill_desc = descriptor(&vertex, "colored_fragment", PixelFormat::RGBA16Float);
++        each_device(Label::FetchOverlapping, |name, _, device| {
++            if device.core().feedback_loop || device.core().raster_order {
++                return;
++            }
++            device
++                .grant_indices(IndexClass::Texture, 4096, 1)
++                .expect("a texture index");
++            let color = readable(&device, PixelFormat::RGBA16Float, 1, 4096);
++            if !color.takes_input() {
++                return;
++            }
++            let fill = state(name, &device, &fill_desc);
++            let fetch = state(name, &device, &fetch_desc);
++            let queue = device.new_command_queue(4).expect("a queue");
++            let mut buffers = Buffers::new(&device);
++            let whole = [-1.0f32, -1.0, 3.0, -1.0, -1.0, 3.0];
++            let positions = buffers.of(&device, &floats(&whole.repeat(2)));
++            let fill_rgba = [1.0f32, 0.5, 0.25, 1.0].repeat(6);
++            let colors_buf = buffers.of(&device, &floats(&fill_rgba));
++            let upload = queue.command_buffer().expect("a command buffer");
++            (upload.record_for_test(&[], |_, _| {})).expect("upload");
++            run(name, &upload);
++            settled(&device);
++
++            let counters = device.counters();
++            let before = counters.metrics();
++            let mut rp = RenderPassDescriptor::default();
++            rp.color_attachments[0].texture = Some(color.clone());
++            rp.color_attachments[0].load_action = LoadAction::Clear;
++            rp.color_attachments[0].clear_color = ClearColor {
++                red: 0.0,
++                green: 0.0,
++                blue: 0.0,
++                alpha: 0.0,
++            };
++            let cb = queue.command_buffer().expect("a command buffer");
++            let mut enc = cb.render_command_encoder(&rp).expect("encoder");
++            enc.set_vertex_buffer(Some(&positions), 0, 0).expect("pos");
++            enc.set_vertex_buffer(Some(&colors_buf), 0, 1).expect("col");
++            enc.set_render_pipeline_state(&fill).expect("fill pso");
++            enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++                .expect("ordinary draw");
++            enc.set_render_pipeline_state(&fetch).expect("fetch pso");
++            enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0)
++                .expect("split fetch draw");
++            enc.end_encoding();
++            run(name, &cb);
++            let after = counters.metrics();
++
++            let restarts = after.rendering_interrupts - before.rendering_interrupts;
++            let skipped = after.fetch_restarts_skipped - before.fetch_restarts_skipped;
++            if device.core().fetch_split_restarts {
++                assert_eq!(restarts, 1, "{name}: Qualcomm restarts after ordinary draw");
++                assert_eq!(skipped, 0, "{name}: Qualcomm does not skip ordinary restart");
++            } else {
++                assert_eq!(restarts, 0, "{name}: non-Qualcomm avoids restart");
++                assert_eq!(skipped, 1, "{name}: non-Qualcomm counts skipped restart");
++            }
++            let texel: Vec<u8> = [0, -1, -2, 0]
++                .into_iter()
++                .flat_map(|e| half_power(e - 2).to_le_bytes())
++                .collect();
++            assert_eq!(
++                read(&color, 8),
++                texel.repeat((SIDE * SIDE) as usize),
++                "{name}: fetch sees ordinary draw and both overlapping triangles"
++            );
++        });
++    }
++}
++
++#[test]
++fn fetch_split_restarts_gated_to_qualcomm_or_override() {
++    use ash::vk;
++    use std::ffi::OsStr;
++    use crate::device::fetch_split_restarts_for;
++
++    assert!(fetch_split_restarts_for(
++        vk::DriverId::QUALCOMM_PROPRIETARY,
++        None
++    ));
++    assert!(!fetch_split_restarts_for(
++        vk::DriverId::SAMSUNG_PROPRIETARY,
++        None
++    ));
++    assert!(!fetch_split_restarts_for(
++        vk::DriverId::ARM_PROPRIETARY,
++        None
++    ));
++    assert!(!fetch_split_restarts_for(vk::DriverId::MESA_LLVMPIPE, None));
++
++    // Diagnostic override can force restarts on or off on any driver.
++    assert!(fetch_split_restarts_for(
++        vk::DriverId::SAMSUNG_PROPRIETARY,
++        Some(OsStr::new("1"))
++    ));
++    assert!(!fetch_split_restarts_for(
++        vk::DriverId::QUALCOMM_PROPRIETARY,
++        Some(OsStr::new("0"))
++    ));
+ }

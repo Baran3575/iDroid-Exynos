@@ -1,0 +1,2055 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "google-labs-stitch[bot]"
+ <315546542+google-labs-stitch[bot]@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 13:56:54 +0000
+Subject: [PATCH] Batch non-overlapping triangles in split framebuffer-fetch
+ draws
+
+On devices without VK_EXT_rasterization_order_attachment_access,
+separate_fetch_triangles() previously split every TRIANGLE_LIST draw
+into 3-vertex / 3-index draws with a BY_REGION pipeline barrier after
+each triangle. For disjoint UI quads and small non-overlapping triangle
+batches, this doubles or multiplies draw calls and in-pass barriers
+without any pixel overlap between triangles in the draw.
+
+Analyze passthrough vertex shaders at pipeline creation time and inspect
+host-readable vertex/index data (Shared, Managed, or cached
+set_vertex_bytes) at draw time to group contiguous non-overlapping
+triangles into a single draw followed by one BY_REGION barrier, with a
+fast path for 2-triangle disjoint quads and a 64-triangle cap. Any
+Private vertex buffer, non-passthrough vertex shader, oversized draw, or
+potentially overlapping triangle conservatively falls back to splitting.
+
+Add FetchBatchedDraws / FetchTrianglesCoalesced runtime counters and
+unit/on-device tests covering quad batching, overlapping splits, and
+passthrough shader detection.
+
+Upstream-Status: Pending
+Signed-off-by: google-labs-stitch[bot] <315546542+google-labs-stitch[bot]@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/counters.rs   |   20 +
+ .../metal2vulkan-runtime/src/fetch_batch.rs   | 1189 +++++++++++++++++
+ crates/metal2vulkan-runtime/src/lib.rs        |    1 +
+ crates/metal2vulkan-runtime/src/render.rs     |   22 +-
+ .../src/render_encoder.rs                     |  233 +++-
+ .../metal2vulkan-runtime/src/tests/fetch.rs   |  356 +++++
+ .../src/tests/indirect.rs                     |    1 +
+ 7 files changed, 1790 insertions(+), 32 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/fetch_batch.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 705b21d7afca783495083a96a1adca466523f4ad..dbf7a7b1b279b33468d935c32edebd0bed4143f0 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -440,6 +440,10 @@ pub(crate) enum Metric {
+     RenderingInterrupts,
+     /// [`Metrics::fetch_restarts_skipped`].
+     FetchRestartsSkipped,
++    /// [`Metrics::fetch_batched_draws`].
++    FetchBatchedDraws,
++    /// [`Metrics::fetch_triangles_coalesced`].
++    FetchTrianglesCoalesced,
+     /// [`Metrics::mesh_threadgroups_past_device`].
+     MeshThreadgroupsPastDevice,
+     /// [`Metrics::mesh_draws_launched`].
+@@ -596,6 +600,8 @@ const METRIC_ORDER: [Metric; METRICS] = [
+     Metric::SampleInterpolatingStates,
+     Metric::RenderingInterrupts,
+     Metric::FetchRestartsSkipped,
++    Metric::FetchBatchedDraws,
++    Metric::FetchTrianglesCoalesced,
+     Metric::MeshThreadgroupsPastDevice,
+     Metric::MeshDrawsLaunched,
+     Metric::MeshObjectGridsWhole,
+@@ -1310,6 +1316,8 @@ struct Atomics {
+     sample_interpolating_states: AtomicU64,
+     rendering_interrupts: AtomicU64,
+     fetch_restarts_skipped: AtomicU64,
++    fetch_batched_draws: AtomicU64,
++    fetch_triangles_coalesced: AtomicU64,
+     mesh_threadgroups_past_device: AtomicU64,
+     mesh_draws_launched: AtomicU64,
+     mesh_object_grids_whole: AtomicU64,
+@@ -1607,6 +1615,8 @@ impl Counters {
+             Metric::SampleInterpolatingStates => &a.sample_interpolating_states,
+             Metric::RenderingInterrupts => &a.rendering_interrupts,
+             Metric::FetchRestartsSkipped => &a.fetch_restarts_skipped,
++            Metric::FetchBatchedDraws => &a.fetch_batched_draws,
++            Metric::FetchTrianglesCoalesced => &a.fetch_triangles_coalesced,
+             Metric::MeshThreadgroupsPastDevice => &a.mesh_threadgroups_past_device,
+             Metric::MeshDrawsLaunched => &a.mesh_draws_launched,
+             Metric::MeshObjectGridsWhole => &a.mesh_object_grids_whole,
+@@ -3098,6 +3108,8 @@ impl Counters {
+             sample_interpolating_states: a.sample_interpolating_states.load(Relaxed),
+             rendering_interrupts: a.rendering_interrupts.load(Relaxed),
+             fetch_restarts_skipped: a.fetch_restarts_skipped.load(Relaxed),
++            fetch_batched_draws: a.fetch_batched_draws.load(Relaxed),
++            fetch_triangles_coalesced: a.fetch_triangles_coalesced.load(Relaxed),
+             mesh_threadgroups_past_device: a.mesh_threadgroups_past_device.load(Relaxed),
+             mesh_draws_launched: a.mesh_draws_launched.load(Relaxed),
+             mesh_object_grids_whole: a.mesh_object_grids_whole.load(Relaxed),
+@@ -4934,6 +4946,14 @@ pub struct Metrics {
+     /// nothing yet or its last draw being such a split draw (`crate::render_encoder`). No Metal
+     /// counterpart.
+     pub fetch_restarts_skipped: u64,
++    /// Multi-triangle batches emitted by `separate_fetch_triangles` on devices without
++    /// rasterization order when contiguous triangles are proven non-overlapping
++    /// (`crate::fetch_batch`). No Metal counterpart.
++    pub fetch_batched_draws: u64,
++    /// Additional triangles folded into batched `separate_fetch_triangles` draws (`tri_count - 1`
++    /// per multi-triangle batch), equal to the number of per-triangle draws and `BY_REGION`
++    /// barriers avoided. No Metal counterpart.
++    pub fetch_triangles_coalesced: u64,
+     /// Mesh draws refused because an object or mesh threadgroup was within Metal's maximum for its
+     /// stage and past the state's on this device, which the stage's Vulkan limits hold
+     /// ([`Limit::MeshThreadgroupThreads`](crate::Limit::MeshThreadgroupThreads)): draws the guest
+diff --git a/crates/metal2vulkan-runtime/src/fetch_batch.rs b/crates/metal2vulkan-runtime/src/fetch_batch.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..41d4fbdff237aece58f4a1bfd33eedb910ea59ce
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/fetch_batch.rs
+@@ -0,0 +1,1189 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++
++//! Disjoint triangle batching for unordered framebuffer-fetch draws (`separate_fetch_triangles`).
++//!
++//! On devices without `VK_EXT_rasterization_order_attachment_access`, Metal still orders
++//! framebuffer-fetch (`[[color(n)]]`) reads in primitive order within a single draw call.
++//! Splitting every triangle into its own draw with a `BY_REGION` barrier preserves that order,
++//! but doubles draw and barrier counts for ordinary 2-triangle UI quads and multiplies them for
++//! disjoint UI meshes.
++//!
++//! When a single-sample, non-instanced `TRIANGLE_LIST` fetch draw has a passthrough vertex shader
++//! and host-readable vertex/index data (`Shared`, `Managed`, or cached `set_vertex_bytes`), this
++//! module inspects up to [`MAX_BATCH_TRIANGLES`] triangles in NDC space and groups contiguous
++//! non-overlapping triangles into a single draw. Any draw that exceeds the limit, uses `Private`
++//! vertex/index data, uses a non-passthrough vertex shader, or contains non-finite/clipped
++//! coordinates conservatively falls back to the 3-vertex split loop.
++
++use crate::pipeline::FieldValue;
++use crate::render::{DrawPlace, VERTEX};
++use crate::IndexType;
++use ash::vk;
++use metal2vulkan::pipeline::{VertexInputState, VertexStride};
++use std::collections::HashMap;
++
++/// Maximum number of triangles inspected on the CPU per fetch draw.
++pub(crate) const MAX_BATCH_TRIANGLES: u32 = 64;
++
++/// Maximum `set_vertex_bytes` payload cached on the host for triangle-bound inspection.
++pub(crate) const MAX_CACHED_VERTEX_BYTES: usize = 4096;
++
++/// Vertex position encoding supported by the CPU triangle-bound decoder.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum PositionFormat {
++    Float2,
++    Float3,
++    Float4,
++    Half2,
++    Half4,
++}
++
++impl PositionFormat {
++    fn from_vk(format: vk::Format) -> Option<Self> {
++        match format {
++            vk::Format::R32G32_SFLOAT => Some(Self::Float2),
++            vk::Format::R32G32B32_SFLOAT => Some(Self::Float3),
++            vk::Format::R32G32B32A32_SFLOAT => Some(Self::Float4),
++            vk::Format::R16G16_SFLOAT => Some(Self::Half2),
++            vk::Format::R16G16B16A16_SFLOAT => Some(Self::Half4),
++            _ => None,
++        }
++    }
++
++    fn has_w(self) -> bool {
++        matches!(self, Self::Float4 | Self::Half4)
++    }
++}
++
++/// Normalized fixed-function vertex attribute description for passthrough detection.
++#[derive(Clone, Copy)]
++pub(crate) struct VertexAttrInfo {
++    pub(crate) location: u32,
++    pub(crate) buffer_index: u32,
++    pub(crate) offset: u32,
++    pub(crate) stride: VertexStride,
++    pub(crate) format: vk::Format,
++    pub(crate) vertex_rate: bool,
++}
++
++impl VertexAttrInfo {
++    pub(crate) fn from_state(state: &VertexInputState) -> Vec<Self> {
++        state
++            .attributes
++            .iter()
++            .filter_map(|attr| {
++                let binding = state.bindings.iter().find(|b| b.binding == attr.binding)?;
++                Some(Self {
++                    location: attr.location,
++                    buffer_index: binding.buffer_index,
++                    offset: attr.offset,
++                    stride: binding.stride,
++                    format: vk::Format::from_raw(attr.format.as_raw()),
++                    vertex_rate: binding.input_rate == metal2vulkan::vk::VertexInputRate::VERTEX,
++                })
++            })
++            .collect()
++    }
++}
++
++/// Verified passthrough source of a vertex shader's clip-space `(x, y, w)` coordinates.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) enum PositionSource {
++    /// Fixed-function `[[stage_in]]` attribute at vertex rate.
++    VertexAttribute {
++        buffer_index: u32,
++        offset: u32,
++        stride: VertexStride,
++        format: PositionFormat,
++        /// Constant positive `w` when the shader supplies `w` as a literal (e.g. `1.0`);
++        /// `None` when `w` is read from component 3 of `format`.
++        const_w: Option<f32>,
++    },
++    /// Buffer slot indexed linearly by `BuiltIn VertexIndex` (`base + vid * stride + byte_offset`).
++    VertexBuffer {
++        buffer_index: u32,
++        byte_offset: u32,
++        stride: u32,
++        format: PositionFormat,
++        const_w: Option<f32>,
++    },
++}
++
++/// Host-readable byte range backed by a `Shared`/`Managed` buffer or cached `set_vertex_bytes`.
++///
++/// Reads copy bytes via raw unaligned loads rather than forming a `&[u8]` slice over memory that
++/// may be shared with the GPU.
++#[derive(Clone, Copy)]
++pub(crate) struct HostBytesView {
++    ptr: *const u8,
++    len: usize,
++}
++
++impl HostBytesView {
++    /// Creates a view from a raw pointer and byte length.
++    ///
++    /// # Safety
++    ///
++    /// When `len > 0`, `ptr` must be valid for reads of `len` bytes for the lifetime of the view.
++    pub(crate) unsafe fn from_raw(ptr: *const u8, len: usize) -> Self {
++        Self { ptr, len }
++    }
++
++    /// Creates a view from a host byte slice.
++    pub(crate) fn from_slice(slice: &[u8]) -> Self {
++        Self {
++            ptr: slice.as_ptr(),
++            len: slice.len(),
++        }
++    }
++
++    fn read_bytes<const N: usize>(&self, offset: usize) -> Option<[u8; N]> {
++        let end = offset.checked_add(N)?;
++        if end > self.len {
++            return None;
++        }
++        let mut out = [0u8; N];
++        // SAFETY: `offset + N <= self.len` and the caller guarantees `ptr..ptr+len` is readable.
++        unsafe {
++            self.ptr
++                .add(offset)
++                .copy_to_nonoverlapping(out.as_mut_ptr(), N);
++        }
++        Some(out)
++    }
++
++    fn read_u16(&self, offset: usize) -> Option<u16> {
++        Some(u16::from_le_bytes(self.read_bytes::<2>(offset)?))
++    }
++
++    fn read_u32(&self, offset: usize) -> Option<u32> {
++        Some(u32::from_le_bytes(self.read_bytes::<4>(offset)?))
++    }
++
++    fn read_f32(&self, offset: usize) -> Option<f32> {
++        Some(f32::from_le_bytes(self.read_bytes::<4>(offset)?))
++    }
++
++    fn read_f16(&self, offset: usize) -> Option<f32> {
++        Some(f16_to_f32(self.read_u16(offset)?))
++    }
++}
++
++/// Decodes an IEEE-754 binary16 value to `f32`.
++fn f16_to_f32(bits: u16) -> f32 {
++    let sign = u32::from(bits & 0x8000) << 16;
++    let exp = u32::from((bits >> 10) & 0x1f);
++    let frac = u32::from(bits & 0x03ff);
++    let f32_bits = if exp == 0 {
++        if frac == 0 {
++            sign
++        } else {
++            // Subnormal half -> normalized float.
++            let mut f = frac;
++            let mut e = 127 - 14;
++            while (f & 0x0400) == 0 {
++                f <<= 1;
++                e -= 1;
++            }
++            f &= 0x03ff;
++            sign | (e << 23) | (f << 13)
++        }
++    } else if exp == 0x1f {
++        // Inf or NaN.
++        sign | (0xff << 23) | (frac << 13)
++    } else {
++        sign | ((exp + (127 - 15)) << 23) | (frac << 13)
++    };
++    f32::from_bits(f32_bits)
++}
++
++/// A 2D NDC triangle with precomputed AABB and normalized CCW winding.
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct Tri2D {
++    verts: [[f64; 2]; 3],
++    min: [f64; 2],
++    max: [f64; 2],
++    degenerate: bool,
++}
++
++impl Tri2D {
++    pub(crate) fn from_ndc(v0: [f64; 2], v1: [f64; 2], v2: [f64; 2]) -> Option<Self> {
++        for v in [v0, v1, v2] {
++            if !v[0].is_finite() || !v[1].is_finite() {
++                return None;
++            }
++        }
++        let area2 = cross(v0, v1, v2);
++        let (verts, degenerate) = if area2 > 0.0 {
++            ([v0, v1, v2], false)
++        } else if area2 < 0.0 {
++            ([v0, v2, v1], false)
++        } else {
++            ([v0, v1, v2], true)
++        };
++        let min = [
++            v0[0].min(v1[0]).min(v2[0]),
++            v0[1].min(v1[1]).min(v2[1]),
++        ];
++        let max = [
++            v0[0].max(v1[0]).max(v2[0]),
++            v0[1].max(v1[1]).max(v2[1]),
++        ];
++        Some(Self {
++            verts,
++            min,
++            max,
++            degenerate,
++        })
++    }
++}
++
++#[inline]
++fn cross(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
++    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
++}
++
++/// Returns `true` if the edge `p0 -> p1` of a CCW triangle separates it from all vertices of
++/// `other`, accounting for 4-bit subpixel snapping on non-shared diagonal edges.
++#[inline]
++fn edge_separates(p0: [f64; 2], p1: [f64; 2], other: &[[f64; 2]; 3]) -> bool {
++    let axis_aligned = p0[0] == p1[0] || p0[1] == p1[1];
++    if axis_aligned {
++        return other.iter().all(|&q| cross(p0, p1, q) <= 0.0);
++    }
++    let dx = p1[0] - p0[0];
++    let dy = p1[1] - p0[1];
++    let margin = -1e-5 * (dx * dx + dy * dy).sqrt();
++    other.iter().all(|&q| {
++        if q == p0 || q == p1 {
++            true
++        } else {
++            cross(p0, p1, q) < margin
++        }
++    })
++}
++
++/// Returns `true` when `a` and `b` are proven to have disjoint open interiors (cannot cover the
++/// same pixel center under Vulkan/Metal top-left fill rules).
++pub(crate) fn triangles_disjoint(a: &Tri2D, b: &Tri2D) -> bool {
++    if a.degenerate || b.degenerate {
++        return false;
++    }
++    // Fast AABB rejection (axis-aligned separating line).
++    if a.max[0] <= b.min[0]
++        || b.max[0] <= a.min[0]
++        || a.max[1] <= b.min[1]
++        || b.max[1] <= a.min[1]
++    {
++        return true;
++    }
++    // Exact 2D SAT across the 3 edges of `a` and 3 edges of `b`.
++    for i in 0..3 {
++        let j = (i + 1) % 3;
++        if edge_separates(a.verts[i], a.verts[j], &b.verts) {
++            return true;
++        }
++        if edge_separates(b.verts[i], b.verts[j], &a.verts) {
++            return true;
++        }
++    }
++    false
++}
++
++/// Plans contiguous `(tri_start, tri_count)` batches for `tris`, writing them into `out` and
++/// returning the number of batches.
++///
++/// Triangles inside any single batch are pairwise disjoint. A new batch starts whenever a
++/// triangle may overlap an earlier triangle in the current batch.
++pub(crate) fn plan_batches(
++    tris: &[Tri2D],
++    out: &mut [(u32, u32); MAX_BATCH_TRIANGLES as usize],
++) -> usize {
++    let n = tris.len();
++    if n == 0 {
++        return 0;
++    }
++    // Fast path for 2-triangle (6-vertex / 6-index) quads.
++    if n == 2 {
++        if triangles_disjoint(&tris[0], &tris[1]) {
++            out[0] = (0, 2);
++            return 1;
++        }
++        out[0] = (0, 1);
++        out[1] = (1, 1);
++        return 2;
++    }
++    let mut batches = 0usize;
++    let mut batch_start = 0usize;
++    for i in 1..n {
++        let overlaps_batch = (batch_start..i).any(|j| !triangles_disjoint(&tris[j], &tris[i]));
++        if overlaps_batch {
++            out[batches] = (batch_start as u32, (i - batch_start) as u32);
++            batches += 1;
++            batch_start = i;
++        }
++    }
++    out[batches] = (batch_start as u32, (n - batch_start) as u32);
++    batches + 1
++}
++
++/// Decodes one vertex's NDC `(x, y)` from `bytes` at `vertex_index`.
++fn decode_vertex_ndc(
++    bytes: HostBytesView,
++    vertex_index: u32,
++    byte_offset: u32,
++    stride: u32,
++    format: PositionFormat,
++    const_w: Option<f32>,
++) -> Option<[f64; 2]> {
++    let base = (usize::try_from(vertex_index).ok()?)
++        .checked_mul(usize::try_from(stride).ok()?)?
++        .checked_add(usize::try_from(byte_offset).ok()?)?;
++    let (x, y, w) = match format {
++        PositionFormat::Float2 | PositionFormat::Float3 => {
++            let x = bytes.read_f32(base)?;
++            let y = bytes.read_f32(base.checked_add(4)?)?;
++            (x, y, const_w?)
++        }
++        PositionFormat::Float4 => {
++            let x = bytes.read_f32(base)?;
++            let y = bytes.read_f32(base.checked_add(4)?)?;
++            let w = match const_w {
++                Some(w) => w,
++                None => bytes.read_f32(base.checked_add(12)?)?,
++            };
++            (x, y, w)
++        }
++        PositionFormat::Half2 => {
++            let x = bytes.read_f16(base)?;
++            let y = bytes.read_f16(base.checked_add(2)?)?;
++            (x, y, const_w?)
++        }
++        PositionFormat::Half4 => {
++            let x = bytes.read_f16(base)?;
++            let y = bytes.read_f16(base.checked_add(2)?)?;
++            let w = match const_w {
++                Some(w) => w,
++                None => bytes.read_f16(base.checked_add(6)?)?,
++            };
++            (x, y, w)
++        }
++    };
++    if !x.is_finite() || !y.is_finite() || !w.is_finite() || w <= 0.0 {
++        return None;
++    }
++    let inv_w = 1.0 / f64::from(w);
++    Some([f64::from(x) * inv_w, f64::from(y) * inv_w])
++}
++
++/// Decodes `tri_count` triangles of a direct `TRIANGLE_LIST` draw into `out`.
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn decode_direct_triangles(
++    bytes: HostBytesView,
++    vertex_start: u32,
++    tri_count: u32,
++    byte_offset: u32,
++    stride: u32,
++    format: PositionFormat,
++    const_w: Option<f32>,
++    out: &mut [Tri2D; MAX_BATCH_TRIANGLES as usize],
++) -> Option<usize> {
++    if tri_count == 0 || tri_count > MAX_BATCH_TRIANGLES {
++        return None;
++    }
++    for t in 0..tri_count {
++        let base_v = vertex_start.checked_add(t * 3)?;
++        let v0 = decode_vertex_ndc(bytes, base_v, byte_offset, stride, format, const_w)?;
++        let v1 = decode_vertex_ndc(bytes, base_v + 1, byte_offset, stride, format, const_w)?;
++        let v2 = decode_vertex_ndc(bytes, base_v + 2, byte_offset, stride, format, const_w)?;
++        out[t as usize] = Tri2D::from_ndc(v0, v1, v2)?;
++    }
++    Some(tri_count as usize)
++}
++
++/// Decodes `tri_count` triangles of an indexed `TRIANGLE_LIST` draw into `out`.
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn decode_indexed_triangles(
++    vertices: HostBytesView,
++    indices: HostBytesView,
++    index_type: IndexType,
++    base_vertex: i32,
++    tri_count: u32,
++    byte_offset: u32,
++    stride: u32,
++    format: PositionFormat,
++    const_w: Option<f32>,
++    out: &mut [Tri2D; MAX_BATCH_TRIANGLES as usize],
++) -> Option<usize> {
++    if tri_count == 0 || tri_count > MAX_BATCH_TRIANGLES {
++        return None;
++    }
++    let read_index = |i: u32| -> Option<u32> {
++        let raw = match index_type {
++            IndexType::UInt16 => u32::from(indices.read_u16(usize::try_from(i).ok()? * 2)?),
++            IndexType::UInt32 => indices.read_u32(usize::try_from(i).ok()? * 4)?,
++        };
++        raw.checked_add_signed(base_vertex)
++    };
++    for t in 0..tri_count {
++        let i0 = read_index(t * 3)?;
++        let i1 = read_index(t * 3 + 1)?;
++        let i2 = read_index(t * 3 + 2)?;
++        let v0 = decode_vertex_ndc(vertices, i0, byte_offset, stride, format, const_w)?;
++        let v1 = decode_vertex_ndc(vertices, i1, byte_offset, stride, format, const_w)?;
++        let v2 = decode_vertex_ndc(vertices, i2, byte_offset, stride, format, const_w)?;
++        out[t as usize] = Tri2D::from_ndc(v0, v1, v2)?;
++    }
++    Some(tri_count as usize)
++}
++
++// ---------------------------------------------------------------------------
++// SPIR-V passthrough vertex shader analyzer
++// ---------------------------------------------------------------------------
++
++const SPIRV_MAGIC: u32 = 0x0723_0203;
++const EXEC_MODEL_VERTEX: u32 = 0;
++
++const OP_ENTRY_POINT: u16 = 15;
++const OP_TYPE_INT: u16 = 21;
++const OP_TYPE_FLOAT: u16 = 22;
++const OP_TYPE_VECTOR: u16 = 23;
++const OP_TYPE_STRUCT: u16 = 30;
++const OP_TYPE_POINTER: u16 = 32;
++const OP_CONSTANT: u16 = 43;
++const OP_CONSTANT_COMPOSITE: u16 = 44;
++const OP_FUNCTION: u16 = 54;
++const OP_FUNCTION_END: u16 = 56;
++const OP_FUNCTION_CALL: u16 = 57;
++const OP_VARIABLE: u16 = 59;
++const OP_LOAD: u16 = 61;
++const OP_STORE: u16 = 62;
++const OP_ACCESS_CHAIN: u16 = 65;
++const OP_IN_BOUNDS_ACCESS_CHAIN: u16 = 66;
++const OP_DECORATE: u16 = 71;
++const OP_MEMBER_DECORATE: u16 = 72;
++const OP_VECTOR_SHUFFLE: u16 = 79;
++const OP_COMPOSITE_CONSTRUCT: u16 = 80;
++const OP_COMPOSITE_EXTRACT: u16 = 81;
++const OP_COPY_OBJECT: u16 = 83;
++const OP_UCONVERT: u16 = 113;
++const OP_SCONVERT: u16 = 114;
++const OP_FCONVERT: u16 = 115;
++const OP_CONVERT_U_TO_PTR: u16 = 120;
++const OP_BITCAST: u16 = 124;
++const OP_IADD: u16 = 128;
++const OP_IMUL: u16 = 132;
++const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
++
++const SC_INPUT: u32 = 1;
++const SC_OUTPUT: u32 = 3;
++const SC_PUSH_CONSTANT: u32 = 9;
++
++const DEC_BUILT_IN: u32 = 11;
++const DEC_LOCATION: u32 = 30;
++const DEC_OFFSET: u32 = 35;
++
++const BUILTIN_POSITION: u32 = 0;
++const BUILTIN_VERTEX_INDEX: u32 = 42;
++
++#[derive(Clone, Debug)]
++enum SpvType {
++    Int { width: u32 },
++    Float { width: u32 },
++    Vector { elem: u32, count: u32 },
++    Struct { members: Vec<u32> },
++    Pointer { pointee: u32 },
++}
++
++#[derive(Clone, Debug)]
++enum SpvConst {
++    Int(u64),
++    Float(f32),
++    Composite(Vec<u32>),
++}
++
++#[derive(Clone, Debug)]
++enum SpvInst<'a> {
++    Load { ty: u32, ptr: u32 },
++    AccessChain { base: u32, indices: &'a [u32] },
++    VectorShuffle { v1: u32, v2: u32, comps: &'a [u32] },
++    CompositeConstruct { constituents: &'a [u32] },
++    CompositeExtract { composite: u32, indices: &'a [u32] },
++    UnaryPass(u32),
++    ConvertUToPtr { val: u32 },
++    IAdd(u32, u32),
++    IMul(u32, u32),
++    Shl(u32, u32),
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum ScalarOrigin {
++    Const(f32),
++    InputAttr {
++        location: u32,
++        component: u32,
++    },
++    BufferElem {
++        buffer_index: u32,
++        byte_offset: u32,
++        stride: u32,
++        format: PositionFormat,
++        component: u32,
++    },
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct LinearAddr {
++    buffer_index: u32,
++    stride: u64,
++    byte_offset: u64,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum IntExpr {
++    Const(u64),
++    VertexIndexScaled { stride: u64, offset: u64 },
++    BufferAddr(LinearAddr),
++}
++
++struct SpvAnalyzer<'a> {
++    types: HashMap<u32, SpvType>,
++    consts: HashMap<u32, SpvConst>,
++    vars: HashMap<u32, (u32, u32)>, // var_id -> (ptr_type_id, storage_class)
++    var_builtin: HashMap<u32, u32>,
++    var_location: HashMap<u32, u32>,
++    member_builtin: HashMap<(u32, u32), u32>,
++    member_offset: HashMap<(u32, u32), u32>,
++    insts: HashMap<u32, SpvInst<'a>>,
++    push_buffers: HashMap<u32, u32>, // push byte offset -> VERTEX buffer slot index
++}
++
++impl<'a> SpvAnalyzer<'a> {
++    fn type_lanes(&self, ty: u32) -> Option<u32> {
++        match self.types.get(&ty)? {
++            SpvType::Float { .. } | SpvType::Int { .. } => Some(1),
++            SpvType::Vector { count, .. } => Some(*count),
++            _ => None,
++        }
++    }
++
++    fn value_lanes(&self, id: u32) -> Option<u32> {
++        if let Some(c) = self.consts.get(&id) {
++            return match c {
++                SpvConst::Float(_) | SpvConst::Int(_) => Some(1),
++                SpvConst::Composite(elems) => Some(elems.len() as u32),
++            };
++        }
++        match self.insts.get(&id)? {
++            SpvInst::Load { ty, .. } => self.type_lanes(*ty),
++            SpvInst::VectorShuffle { comps, .. } => Some(comps.len() as u32),
++            SpvInst::CompositeConstruct { constituents } => {
++                let mut total = 0u32;
++                for &c in *constituents {
++                    total += self.value_lanes(c)?;
++                }
++                Some(total)
++            }
++            SpvInst::CompositeExtract { .. } => Some(1),
++            SpvInst::UnaryPass(src) => self.value_lanes(*src),
++            _ => None,
++        }
++    }
++
++    fn const_u64(&self, id: u32) -> Option<u64> {
++        match self.consts.get(&id)? {
++            SpvConst::Int(v) => Some(*v),
++            _ => None,
++        }
++    }
++
++    fn pointee_type(&self, ptr_ty: u32) -> Option<u32> {
++        match self.types.get(&ptr_ty)? {
++            SpvType::Pointer { pointee } => Some(*pointee),
++            _ => None,
++        }
++    }
++
++    fn position_format_of(&self, ty: u32) -> Option<PositionFormat> {
++        let SpvType::Vector { elem, count } = self.types.get(&ty)? else {
++            return None;
++        };
++        let SpvType::Float { width } = self.types.get(elem)? else {
++            return None;
++        };
++        match (width, count) {
++            (32, 2) => Some(PositionFormat::Float2),
++            (32, 3) => Some(PositionFormat::Float3),
++            (32, 4) => Some(PositionFormat::Float4),
++            (16, 2) => Some(PositionFormat::Half2),
++            (16, 4) => Some(PositionFormat::Half4),
++            _ => None,
++        }
++    }
++
++    fn is_position_ptr(&self, ptr_id: u32) -> bool {
++        if let Some(&(ptr_ty, sc)) = self.vars.get(&ptr_id) {
++            return sc == SC_OUTPUT
++                && self.var_builtin.get(&ptr_id) == Some(&BUILTIN_POSITION)
++                && self.pointee_type(ptr_ty).is_some();
++        }
++        if let Some(SpvInst::AccessChain { base, indices }) = self.insts.get(&ptr_id) {
++            if let Some(&(ptr_ty, sc)) = self.vars.get(base) {
++                if sc != SC_OUTPUT || indices.len() != 1 {
++                    return false;
++                }
++                let Some(pointee) = self.pointee_type(ptr_ty) else {
++                    return false;
++                };
++                let Some(member) = self.const_u64(indices[0]).and_then(|m| u32::try_from(m).ok())
++                else {
++                    return false;
++                };
++                return self.member_builtin.get(&(pointee, member)) == Some(&BUILTIN_POSITION);
++            }
++        }
++        false
++    }
++
++    fn resolve_int(&self, id: u32, depth: u32) -> Option<IntExpr> {
++        if depth == 0 {
++            return None;
++        }
++        if let Some(v) = self.const_u64(id) {
++            return Some(IntExpr::Const(v));
++        }
++        match self.insts.get(&id)? {
++            SpvInst::UnaryPass(src) => self.resolve_int(*src, depth - 1),
++            SpvInst::Load { ptr, .. } => {
++                // BuiltIn VertexIndex input variable.
++                if let Some(&(_, SC_INPUT)) = self.vars.get(ptr) {
++                    if self.var_builtin.get(ptr) == Some(&BUILTIN_VERTEX_INDEX) {
++                        return Some(IntExpr::VertexIndexScaled {
++                            stride: 1,
++                            offset: 0,
++                        });
++                    }
++                }
++                // PushConstant buffer base address.
++                if let Some(SpvInst::AccessChain { base, indices }) = self.insts.get(ptr) {
++                    if let Some(&(ptr_ty, SC_PUSH_CONSTANT)) = self.vars.get(base) {
++                        let mut cur_ty = self.pointee_type(ptr_ty)?;
++                        let mut total_offset = 0u32;
++                        for &idx_id in *indices {
++                            let member = u32::try_from(self.const_u64(idx_id)?).ok()?;
++                            let member_off = *self.member_offset.get(&(cur_ty, member))?;
++                            total_offset = total_offset.checked_add(member_off)?;
++                            let SpvType::Struct { members } = self.types.get(&cur_ty)? else {
++                                return None;
++                            };
++                            cur_ty = *members.get(member as usize)?;
++                        }
++                        let slot = *self.push_buffers.get(&total_offset)?;
++                        return Some(IntExpr::BufferAddr(LinearAddr {
++                            buffer_index: slot,
++                            stride: 0,
++                            byte_offset: 0,
++                        }));
++                    }
++                }
++                None
++            }
++            SpvInst::IAdd(a, b) => {
++                let lhs = self.resolve_int(*a, depth - 1)?;
++                let rhs = self.resolve_int(*b, depth - 1)?;
++                match (lhs, rhs) {
++                    (IntExpr::Const(x), IntExpr::Const(y)) => Some(IntExpr::Const(x.checked_add(y)?)),
++                    (
++                        IntExpr::VertexIndexScaled { stride, offset },
++                        IntExpr::Const(c),
++                    )
++                    | (
++                        IntExpr::Const(c),
++                        IntExpr::VertexIndexScaled { stride, offset },
++                    ) => Some(IntExpr::VertexIndexScaled {
++                        stride,
++                        offset: offset.checked_add(c)?,
++                    }),
++                    (IntExpr::BufferAddr(mut addr), IntExpr::Const(c))
++                    | (IntExpr::Const(c), IntExpr::BufferAddr(mut addr)) => {
++                        addr.byte_offset = addr.byte_offset.checked_add(c)?;
++                        Some(IntExpr::BufferAddr(addr))
++                    }
++                    (
++                        IntExpr::BufferAddr(mut addr),
++                        IntExpr::VertexIndexScaled { stride, offset },
++                    )
++                    | (
++                        IntExpr::VertexIndexScaled { stride, offset },
++                        IntExpr::BufferAddr(mut addr),
++                    ) => {
++                        addr.stride = addr.stride.checked_add(stride)?;
++                        addr.byte_offset = addr.byte_offset.checked_add(offset)?;
++                        Some(IntExpr::BufferAddr(addr))
++                    }
++                    _ => None,
++                }
++            }
++            SpvInst::IMul(a, b) => {
++                let lhs = self.resolve_int(*a, depth - 1)?;
++                let rhs = self.resolve_int(*b, depth - 1)?;
++                match (lhs, rhs) {
++                    (IntExpr::Const(x), IntExpr::Const(y)) => Some(IntExpr::Const(x.checked_mul(y)?)),
++                    (
++                        IntExpr::VertexIndexScaled { stride, offset },
++                        IntExpr::Const(k),
++                    )
++                    | (
++                        IntExpr::Const(k),
++                        IntExpr::VertexIndexScaled { stride, offset },
++                    ) => Some(IntExpr::VertexIndexScaled {
++                        stride: stride.checked_mul(k)?,
++                        offset: offset.checked_mul(k)?,
++                    }),
++                    _ => None,
++                }
++            }
++            SpvInst::Shl(base, shift) => {
++                let lhs = self.resolve_int(*base, depth - 1)?;
++                let IntExpr::Const(s) = self.resolve_int(*shift, depth - 1)? else {
++                    return None;
++                };
++                if s >= 63 {
++                    return None;
++                }
++                let factor = 1u64 << s;
++                match lhs {
++                    IntExpr::Const(x) => Some(IntExpr::Const(x.checked_mul(factor)?)),
++                    IntExpr::VertexIndexScaled { stride, offset } => {
++                        Some(IntExpr::VertexIndexScaled {
++                            stride: stride.checked_mul(factor)?,
++                            offset: offset.checked_mul(factor)?,
++                        })
++                    }
++                    IntExpr::BufferAddr(_) => None,
++                }
++            }
++            _ => None,
++        }
++    }
++
++    fn resolve_psb_ptr(&self, ptr_id: u32, depth: u32) -> Option<LinearAddr> {
++        if depth == 0 {
++            return None;
++        }
++        match self.insts.get(&ptr_id)? {
++            SpvInst::UnaryPass(src) => self.resolve_psb_ptr(*src, depth - 1),
++            SpvInst::ConvertUToPtr { val } => match self.resolve_int(*val, depth - 1)? {
++                IntExpr::BufferAddr(addr) if addr.stride > 0 => Some(addr),
++                _ => None,
++            },
++            SpvInst::AccessChain { base, indices } => {
++                let mut addr = self.resolve_psb_ptr(*base, depth - 1)?;
++                // Walk struct member offsets if any (e.g. single-member wrapper block).
++                if let Some(SpvInst::ConvertUToPtr { .. }) | Some(SpvInst::AccessChain { .. }) =
++                    self.insts.get(base)
++                {
++                    for &idx_id in *indices {
++                        let member = self.const_u64(idx_id)?;
++                        if member != 0 {
++                            return None;
++                        }
++                    }
++                }
++                addr.byte_offset = addr.byte_offset.checked_add(0)?;
++                Some(addr)
++            }
++            _ => None,
++        }
++    }
++
++    fn resolve_component(&self, id: u32, comp: u32, depth: u32) -> Option<ScalarOrigin> {
++        if depth == 0 {
++            return None;
++        }
++        if let Some(c) = self.consts.get(&id) {
++            return match c {
++                SpvConst::Float(f) if comp == 0 => Some(ScalarOrigin::Const(*f)),
++                SpvConst::Composite(elems) => {
++                    let elem_id = *elems.get(comp as usize)?;
++                    self.resolve_component(elem_id, 0, depth - 1)
++                }
++                _ => None,
++            };
++        }
++        match self.insts.get(&id)? {
++            SpvInst::UnaryPass(src) => self.resolve_component(*src, comp, depth - 1),
++            SpvInst::CompositeExtract { composite, indices } => {
++                if indices.len() != 1 || comp != 0 {
++                    return None;
++                }
++                self.resolve_component(*composite, indices[0], depth - 1)
++            }
++            SpvInst::CompositeConstruct { constituents } => {
++                let mut cursor = 0u32;
++                for &c in *constituents {
++                    let lanes = self.value_lanes(c)?;
++                    if comp < cursor + lanes {
++                        return self.resolve_component(c, comp - cursor, depth - 1);
++                    }
++                    cursor += lanes;
++                }
++                None
++            }
++            SpvInst::VectorShuffle { v1, v2, comps } => {
++                let sel = *comps.get(comp as usize)?;
++                if sel == u32::MAX {
++                    return None;
++                }
++                let lanes1 = self.value_lanes(*v1)?;
++                if sel < lanes1 {
++                    self.resolve_component(*v1, sel, depth - 1)
++                } else {
++                    self.resolve_component(*v2, sel - lanes1, depth - 1)
++                }
++            }
++            SpvInst::Load { ty, ptr } => {
++                // Case 1: Fixed-function `[[stage_in]]` Input variable with Location decoration.
++                if let Some(&(_, SC_INPUT)) = self.vars.get(ptr) {
++                    if let Some(&location) = self.var_location.get(ptr) {
++                        return Some(ScalarOrigin::InputAttr {
++                            location,
++                            component: comp,
++                        });
++                    }
++                }
++                // Case 2: PhysicalStorageBuffer load indexed by VertexIndex.
++                if let Some(addr) = self.resolve_psb_ptr(*ptr, depth - 1) {
++                    let format = self.position_format_of(*ty)?;
++                    let byte_offset = u32::try_from(addr.byte_offset).ok()?;
++                    let stride = u32::try_from(addr.stride).ok()?;
++                    return Some(ScalarOrigin::BufferElem {
++                        buffer_index: addr.buffer_index,
++                        byte_offset,
++                        stride,
++                        format,
++                        component: comp,
++                    });
++                }
++                None
++            }
++            _ => None,
++        }
++    }
++}
++
++/// Inspects a compiled vertex stage's SPIR-V module and returns its [`PositionSource`] if and
++/// only if every store to `BuiltIn Position` is a verified passthrough from a supported vertex
++/// attribute or `VertexIndex`-indexed buffer slot.
++pub(crate) fn detect_passthrough_position(
++    spirv: &[u32],
++    attrs: &[VertexAttrInfo],
++    fields: &[(DrawPlace, usize, FieldValue)],
++) -> Option<PositionSource> {
++    if spirv.len() < 5 || spirv[0] != SPIRV_MAGIC {
++        return None;
++    }
++
++    let mut push_buffers = HashMap::new();
++    for &(place, table, value) in fields {
++        if table == VERTEX {
++            if let (DrawPlace::Push(offset), FieldValue::BufferAddress { slot, .. }) =
++                (place, value)
++            {
++                push_buffers.insert(offset, slot);
++            }
++        }
++    }
++
++    let mut analyzer = SpvAnalyzer {
++        types: HashMap::new(),
++        consts: HashMap::new(),
++        vars: HashMap::new(),
++        var_builtin: HashMap::new(),
++        var_location: HashMap::new(),
++        member_builtin: HashMap::new(),
++        member_offset: HashMap::new(),
++        insts: HashMap::new(),
++        push_buffers,
++    };
++
++    let mut vertex_entry = None;
++    let mut in_entry = false;
++    let mut entry_pos_stores = Vec::new();
++
++    let mut i = 5usize;
++    while i < spirv.len() {
++        let head = spirv[i];
++        let count = (head >> 16) as usize;
++        let op = (head & 0xffff) as u16;
++        if count == 0 || i + count > spirv.len() {
++            return None;
++        }
++        let inst = &spirv[i..i + count];
++        i += count;
++
++        match op {
++            OP_ENTRY_POINT if count >= 4 && inst[1] == EXEC_MODEL_VERTEX => {
++                vertex_entry = Some(inst[2]);
++            }
++            OP_DECORATE if count >= 4 => match inst[2] {
++                DEC_BUILT_IN => {
++                    analyzer.var_builtin.insert(inst[1], inst[3]);
++                }
++                DEC_LOCATION => {
++                    analyzer.var_location.insert(inst[1], inst[3]);
++                }
++                _ => {}
++            },
++            OP_MEMBER_DECORATE if count >= 5 => match inst[3] {
++                DEC_BUILT_IN => {
++                    analyzer.member_builtin.insert((inst[1], inst[2]), inst[4]);
++                }
++                DEC_OFFSET => {
++                    analyzer.member_offset.insert((inst[1], inst[2]), inst[4]);
++                }
++                _ => {}
++            },
++            OP_TYPE_INT if count >= 4 => {
++                analyzer.types.insert(inst[1], SpvType::Int { width: inst[2] });
++            }
++            OP_TYPE_FLOAT if count >= 3 => {
++                analyzer
++                    .types
++                    .insert(inst[1], SpvType::Float { width: inst[2] });
++            }
++            OP_TYPE_VECTOR if count >= 4 => {
++                analyzer.types.insert(
++                    inst[1],
++                    SpvType::Vector {
++                        elem: inst[2],
++                        count: inst[3],
++                    },
++                );
++            }
++            OP_TYPE_STRUCT if count >= 2 => {
++                analyzer.types.insert(
++                    inst[1],
++                    SpvType::Struct {
++                        members: inst[2..].to_vec(),
++                    },
++                );
++            }
++            OP_TYPE_POINTER if count >= 4 => {
++                analyzer
++                    .types
++                    .insert(inst[1], SpvType::Pointer { pointee: inst[3] });
++            }
++            OP_CONSTANT if count >= 4 => {
++                let ty = inst[1];
++                let id = inst[2];
++                match analyzer.types.get(&ty) {
++                    Some(SpvType::Int { width: 32 }) => {
++                        analyzer.consts.insert(id, SpvConst::Int(u64::from(inst[3])));
++                    }
++                    Some(SpvType::Int { width: 64 }) if count >= 5 => {
++                        let v = u64::from(inst[3]) | (u64::from(inst[4]) << 32);
++                        analyzer.consts.insert(id, SpvConst::Int(v));
++                    }
++                    Some(SpvType::Float { width: 32 }) => {
++                        analyzer
++                            .consts
++                            .insert(id, SpvConst::Float(f32::from_bits(inst[3])));
++                    }
++                    Some(SpvType::Float { width: 16 }) => {
++                        analyzer
++                            .consts
++                            .insert(id, SpvConst::Float(f16_to_f32(inst[3] as u16)));
++                    }
++                    _ => {}
++                }
++            }
++            OP_CONSTANT_COMPOSITE if count >= 3 => {
++                analyzer
++                    .consts
++                    .insert(inst[2], SpvConst::Composite(inst[3..].to_vec()));
++            }
++            OP_VARIABLE if count >= 4 => {
++                analyzer.vars.insert(inst[2], (inst[1], inst[3]));
++            }
++            OP_FUNCTION if count >= 5 => {
++                in_entry = vertex_entry == Some(inst[2]);
++            }
++            OP_FUNCTION_END => {
++                in_entry = false;
++            }
++            OP_FUNCTION_CALL if in_entry => {
++                // Conservatively decline shaders with helper calls in the entry point.
++                return None;
++            }
++            _ if in_entry => match op {
++                OP_LOAD if count >= 4 => {
++                    analyzer.insts.insert(
++                        inst[2],
++                        SpvInst::Load {
++                            ty: inst[1],
++                            ptr: inst[3],
++                        },
++                    );
++                }
++                OP_STORE if count >= 3 => {
++                    if analyzer.is_position_ptr(inst[1]) {
++                        entry_pos_stores.push(inst[2]);
++                    }
++                }
++                OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if count >= 4 => {
++                    analyzer.insts.insert(
++                        inst[2],
++                        SpvInst::AccessChain {
++                            base: inst[3],
++                            indices: &inst[4..],
++                        },
++                    );
++                }
++                OP_VECTOR_SHUFFLE if count >= 5 => {
++                    analyzer.insts.insert(
++                        inst[2],
++                        SpvInst::VectorShuffle {
++                            v1: inst[3],
++                            v2: inst[4],
++                            comps: &inst[5..],
++                        },
++                    );
++                }
++                OP_COMPOSITE_CONSTRUCT if count >= 3 => {
++                    analyzer.insts.insert(
++                        inst[2],
++                        SpvInst::CompositeConstruct {
++                            constituents: &inst[3..],
++                        },
++                    );
++                }
++                OP_COMPOSITE_EXTRACT if count >= 5 => {
++                    analyzer.insts.insert(
++                        inst[2],
++                        SpvInst::CompositeExtract {
++                            composite: inst[3],
++                            indices: &inst[4..],
++                        },
++                    );
++                }
++                OP_COPY_OBJECT | OP_UCONVERT | OP_SCONVERT | OP_FCONVERT | OP_BITCAST
++                    if count >= 4 =>
++                {
++                    analyzer.insts.insert(inst[2], SpvInst::UnaryPass(inst[3]));
++                }
++                OP_CONVERT_U_TO_PTR if count >= 4 => {
++                    analyzer
++                        .insts
++                        .insert(inst[2], SpvInst::ConvertUToPtr { val: inst[3] });
++                }
++                OP_IADD if count >= 5 => {
++                    analyzer
++                        .insts
++                        .insert(inst[2], SpvInst::IAdd(inst[3], inst[4]));
++                }
++                OP_IMUL if count >= 5 => {
++                    analyzer
++                        .insts
++                        .insert(inst[2], SpvInst::IMul(inst[3], inst[4]));
++                }
++                OP_SHIFT_LEFT_LOGICAL if count >= 5 => {
++                    analyzer
++                        .insts
++                        .insert(inst[2], SpvInst::Shl(inst[3], inst[4]));
++                }
++                _ => {}
++            },
++            _ => {}
++        }
++    }
++
++    if entry_pos_stores.is_empty() {
++        return None;
++    }
++
++    let mut resolved: Option<PositionSource> = None;
++    for val_id in entry_pos_stores {
++        let x = analyzer.resolve_component(val_id, 0, 16)?;
++        let y = analyzer.resolve_component(val_id, 1, 16)?;
++        let w = analyzer.resolve_component(val_id, 3, 16)?;
++        let source = match (x, y) {
++            (
++                ScalarOrigin::InputAttr {
++                    location: lx,
++                    component: 0,
++                },
++                ScalarOrigin::InputAttr {
++                    location: ly,
++                    component: 1,
++                },
++            ) if lx == ly => {
++                let attr = attrs.iter().find(|a| a.location == lx)?;
++                if !attr.vertex_rate {
++                    return None;
++                }
++                let format = PositionFormat::from_vk(attr.format)?;
++                let const_w = match w {
++                    ScalarOrigin::Const(cw) if cw.is_finite() && cw > 0.0 => Some(cw),
++                    ScalarOrigin::InputAttr {
++                        location: lw,
++                        component: 3,
++                    } if lw == lx && format.has_w() => None,
++                    _ => return None,
++                };
++                PositionSource::VertexAttribute {
++                    buffer_index: attr.buffer_index,
++                    offset: attr.offset,
++                    stride: attr.stride,
++                    format,
++                    const_w,
++                }
++            }
++            (
++                ScalarOrigin::BufferElem {
++                    buffer_index: bx,
++                    byte_offset: ox,
++                    stride: sx,
++                    format: fx,
++                    component: 0,
++                },
++                ScalarOrigin::BufferElem {
++                    buffer_index: by,
++                    byte_offset: oy,
++                    stride: sy,
++                    format: fy,
++                    component: 1,
++                },
++            ) if bx == by && ox == oy && sx == sy && fx == fy => {
++                let const_w = match w {
++                    ScalarOrigin::Const(cw) if cw.is_finite() && cw > 0.0 => Some(cw),
++                    ScalarOrigin::BufferElem {
++                        buffer_index: bw,
++                        byte_offset: ow,
++                        stride: sw,
++                        format: fw,
++                        component: 3,
++                    } if bw == bx && ow == ox && sw == sx && fw == fx && fx.has_w() => None,
++                    _ => return None,
++                };
++                PositionSource::VertexBuffer {
++                    buffer_index: bx,
++                    byte_offset: ox,
++                    stride: sx,
++                    format: fx,
++                    const_w,
++                }
++            }
++            _ => return None,
++        };
++        if let Some(prev) = resolved {
++            if prev != source {
++                return None;
++            }
++        } else {
++            resolved = Some(source);
++        }
++    }
++
++    resolved
++}
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index a1918655d7c01a7b76611aafce7d6e4621eebe7e..f53098f06c06b34cbf51ce4a0c5ab77ace0958e0 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -37,6 +37,7 @@ mod extension;
+ mod facts;
+ mod fault;
+ mod fence;
++mod fetch_batch;
+ mod fill;
+ pub mod floor;
+ mod function_table;
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 8b393dda5b01b1c2947543d3e462dc2b33ff300b..113e10d200c147368e0399e279c8ab16bf0cfeb3 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -484,6 +484,9 @@ pub(crate) struct Draws {
+     /// (`RuntimeFact::StencilBitDraws`): each draw takes the draws of
+     /// [`BitDraws`](crate::depth_stencil::BitDraws), each pushing its bit there.
+     pub(crate) stencil_bit: Option<u32>,
++    /// Verified passthrough vertex position source for disjoint triangle batching in
++    /// `separate_fetch_triangles` (`crate::fetch_batch`), `None` for non-passthrough shaders.
++    pub(crate) position_source: Option<crate::fetch_batch::PositionSource>,
+ }
+ 
+ /// The state Vulkan 1.3 lets a draw set, which every render `VkPipeline` takes as dynamic.
+@@ -1957,6 +1960,20 @@ fn draws(
+     planes_fetched.dedup();
+     let offsets = (blocks == [None; TABLES])
+         .then(|| Box::new(OffsetLayout::new(&fields, &bindings, &buffers)));
++    let patches = pipeline.graphics.tessellation.is_some();
++    let selects_viewport = pipeline.graphics.writes_viewport_index;
++    let position_source = (!mesh && !patches && !selects_viewport)
++        .then(|| {
++            pipeline
++                .stages
++                .iter()
++                .find(|stage| stage.stage == metal2vulkan::vk::ShaderStage::VERTEX)
++                .and_then(|stage| {
++                    let attrs = crate::fetch_batch::VertexAttrInfo::from_state(&pipeline.vertex_input);
++                    crate::fetch_batch::detect_passthrough_position(&stage.spirv, &attrs, &fields)
++                })
++        })
++        .flatten();
+     let draws = Draws {
+         buffers,
+         textures,
+@@ -1988,18 +2005,19 @@ fn draws(
+         offsets,
+         blocks,
+         first_instance_zero: divided && !nonzero_first_instance,
+-        patches: pipeline.graphics.tessellation.is_some(),
++        patches,
+         control_point_index_type: (pipeline.graphics.tessellation.as_ref())
+             .map_or(TessellationControlPointIndexType::None, |t| {
+                 t.control_point_index_type
+             }),
+-        selects_viewport: pipeline.graphics.writes_viewport_index,
++        selects_viewport,
+         reads_primitive_id: pipeline.graphics.reads_primitive_id,
+         reads_draw_bases: pipeline
+             .dependencies
+             .iter()
+             .any(|d| d.fact == RuntimeFact::BaseVertexInstance),
+         stencil_bit,
++        position_source,
+     };
+     Ok((draws, (numbered, constexprs)))
+ }
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 3cffc9f472cfaee06026901bb32fd93f0ded140f..1691d71a5a3e95dac7651583adbec4b0ba5dfbfc 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -635,8 +635,9 @@ enum Bound {
+         offset: u64,
+         stride: u64,
+     },
+-    /// A `set_*_bytes` copy in the parameter ring, its length, and its stride.
+-    Bytes(Placed, u32, u64),
++    /// A `set_*_bytes` copy in the parameter ring, its length, its stride, and an optional
++    /// host-side copy of small `set_vertex_bytes` payloads for disjoint fetch-triangle batching.
++    Bytes(Placed, u32, u64, Option<Box<[u8]>>),
+ }
+ 
+ /// One function's argument tables: their objects borrowed from what the command buffer keeps
+@@ -688,11 +689,33 @@ impl Tables {
+     /// The stride buffer slot `slot`'s binding carries, 0 where nothing is bound.
+     fn stride(&self, slot: u32) -> u64 {
+         match self.buffers.get(slot as usize) {
+-            Some(Bound::Buffer { stride, .. } | Bound::Bytes(_, _, stride)) => *stride,
++            Some(Bound::Buffer { stride, .. } | Bound::Bytes(_, _, stride, _)) => *stride,
+             Some(Bound::Empty) | None => 0,
+         }
+     }
+ 
++    /// Host-readable view of buffer slot `slot` when backed by `Shared`/`Managed` memory or
++    /// cached `set_vertex_bytes`, `None` for `Private` buffers or uncached bytes.
++    fn host_bytes(&self, slot: u32) -> Option<crate::fetch_batch::HostBytesView> {
++        match self.buffers.get(slot as usize) {
++            Some(Bound::Buffer { buffer, offset, .. }) => {
++                let ptr = buffer.contents()?;
++                let len = buffer.length().checked_sub(*offset)?;
++                let len = usize::try_from(len).ok()?;
++                let off = usize::try_from(*offset).ok()?;
++                // SAFETY: `ptr` is valid for `buffer.length()` bytes while `buffer` is kept alive
++                // by `self.buffers`, and `off + len == buffer.length()`.
++                Some(unsafe {
++                    crate::fetch_batch::HostBytesView::from_raw(ptr.as_ptr().add(off), len)
++                })
++            }
++            Some(Bound::Bytes(_, _, _, Some(cached))) => {
++                Some(crate::fetch_batch::HostBytesView::from_slice(cached))
++            }
++            _ => None,
++        }
++    }
++
+     /// The texture bound at `slot`, where one is.
+     fn texture(&self, slot: u32) -> Option<&Arc<TextureInner>> {
+         self.textures.get(slot as usize)?.as_deref()
+@@ -718,7 +741,7 @@ impl Tables {
+             Some(Bound::Buffer { buffer, offset, .. }) => {
+                 crate::encoder::bounds(buffer.length(), *offset)
+             }
+-            Some(Bound::Bytes(_, length, _)) => crate::encoder::bounds(u64::from(*length), 0),
++            Some(Bound::Bytes(_, length, _, _)) => crate::encoder::bounds(u64::from(*length), 0),
+             Some(Bound::Empty) | None => [0; 8],
+         }
+     }
+@@ -2178,7 +2201,13 @@ impl RenderCommandEncoder {
+         let slot = slot(index)?;
+         let length = crate::encoder::bytes_length(bytes)?;
+         let placed = self.building().write_ring_placed(bytes)?;
+-        self.tables[table].buffers[slot] = Bound::Bytes(placed, length, stride);
++        let cached = (table == VERTEX
++            && !self.core.raster_order
++            && !self.core.feedback_loop
++            && !self.core.tile_image_color_read
++            && bytes.len() <= crate::fetch_batch::MAX_CACHED_VERTEX_BYTES)
++            .then(|| bytes.to_vec().into_boxed_slice());
++        self.tables[table].buffers[slot] = Bound::Bytes(placed, length, stride, cached);
+         self.changed();
+         Ok(())
+     }
+@@ -3299,6 +3328,94 @@ impl RenderCommandEncoder {
+         Ok(())
+     }
+ 
++    /// Attempts to batch contiguous non-overlapping triangles of a `separate_fetch_triangles`
++    /// draw. Returns `Some(batch_count)` (with `(tri_start, tri_count)` ranges written into `out`)
++    /// when the vertex shader is a verified passthrough, vertex/index data is host-readable, and
++    /// triangle count is within `MAX_BATCH_TRIANGLES`. Returns `None` to fall back to the 3-vertex
++    /// split loop.
++    fn plan_fetch_batches(
++        &self,
++        source: crate::fetch_batch::PositionSource,
++        call: Call<'_>,
++        out: &mut [(u32, u32); crate::fetch_batch::MAX_BATCH_TRIANGLES as usize],
++    ) -> Option<usize> {
++        use crate::fetch_batch::{
++            decode_direct_triangles, decode_indexed_triangles, plan_batches, HostBytesView,
++            PositionSource, Tri2D, MAX_BATCH_TRIANGLES,
++        };
++        use metal2vulkan::pipeline::VertexStride;
++
++        let (buffer_index, byte_offset, stride, format, const_w) = match source {
++            PositionSource::VertexAttribute {
++                buffer_index,
++                offset,
++                stride,
++                format,
++                const_w,
++            } => {
++                let stride = match stride {
++                    VertexStride::Static(s) => s,
++                    VertexStride::PerBind => {
++                        u32::try_from(self.tables[VERTEX].stride(buffer_index)).ok()?
++                    }
++                };
++                (buffer_index, offset, stride, format, const_w)
++            }
++            PositionSource::VertexBuffer {
++                buffer_index,
++                byte_offset,
++                stride,
++                format,
++                const_w,
++            } => (buffer_index, byte_offset, stride, format, const_w),
++        };
++        let vertices = self.tables[VERTEX].host_bytes(buffer_index)?;
++        let zero = Tri2D::from_ndc([0.0, 0.0], [0.0, 0.0], [0.0, 0.0])?;
++        let mut tris = [zero; MAX_BATCH_TRIANGLES as usize];
++        let count = match call {
++            Call::Direct {
++                vertex_start,
++                vertex_count,
++            } => decode_direct_triangles(
++                vertices,
++                vertex_start,
++                vertex_count / 3,
++                byte_offset,
++                stride,
++                format,
++                const_w,
++                &mut tris,
++            )?,
++            Call::Indexed {
++                index_count,
++                indices,
++                base_vertex,
++            } => {
++                let ptr = indices.buffer.contents()?;
++                let len = indices.buffer.length().checked_sub(indices.offset)?;
++                let len = usize::try_from(len).ok()?;
++                let off = usize::try_from(indices.offset).ok()?;
++                // SAFETY: `ptr` is valid for `indices.buffer.length()` bytes during this draw call
++                // and `off + len == indices.buffer.length()`.
++                let index_view = unsafe { HostBytesView::from_raw(ptr.as_ptr().add(off), len) };
++                decode_indexed_triangles(
++                    vertices,
++                    index_view,
++                    indices.index_type,
++                    base_vertex,
++                    index_count / 3,
++                    byte_offset,
++                    stride,
++                    format,
++                    const_w,
++                    &mut tris,
++                )?
++            }
++            _ => return None,
++        };
++        Some(plan_batches(&tris[..count], out))
++    }
++
+     /// Order a split framebuffer-fetch draw after earlier draws of this rendering instance.
+     /// `ordered` clears `drew`, so first mark pending writes stale in case a fetched attachment
+     /// uses a shadow.
+@@ -4432,6 +4549,7 @@ impl RenderCommandEncoder {
+             && !draws.writes_memory
+             && draws.stencil_bit.is_none();
+         if split_fetch && separate_fetch_triangles {
++            let position_source = draws.position_source;
+             match call {
+                 Call::Direct {
+                     vertex_start,
+@@ -4444,17 +4562,42 @@ impl RenderCommandEncoder {
+                     if vertex_count == 3 {
+                         self.draw_one((topology, restart), call, instances, false)?;
+                     } else {
++                        let mut batches = [(0u32, 0u32); crate::fetch_batch::MAX_BATCH_TRIANGLES as usize];
++                        let planned = position_source
++                            .and_then(|source| self.plan_fetch_batches(source, call, &mut batches));
+                         self.order_fetch_split(fetch_split_tail)?;
+-                        for offset in (0..vertex_count).step_by(3) {
+-                            self.draw_one(
+-                                (topology, restart),
+-                                Call::Direct {
+-                                    vertex_start: vertex_start + offset,
+-                                    vertex_count: 3,
+-                                },
+-                                instances,
+-                                false,
+-                            )?;
++                        if let Some(batch_count) = planned {
++                            for &(tri_start, tri_count) in &batches[..batch_count] {
++                                self.draw_one(
++                                    (topology, restart),
++                                    Call::Direct {
++                                        vertex_start: vertex_start + tri_start * 3,
++                                        vertex_count: tri_count * 3,
++                                    },
++                                    instances,
++                                    false,
++                                )?;
++                                if tri_count > 1 {
++                                    let building = self.building();
++                                    building.count(Metric::FetchBatchedDraws);
++                                    building.count_by(
++                                        Metric::FetchTrianglesCoalesced,
++                                        u64::from(tri_count - 1),
++                                    );
++                                }
++                            }
++                        } else {
++                            for offset in (0..vertex_count).step_by(3) {
++                                self.draw_one(
++                                    (topology, restart),
++                                    Call::Direct {
++                                        vertex_start: vertex_start + offset,
++                                        vertex_count: 3,
++                                    },
++                                    instances,
++                                    false,
++                                )?;
++                            }
+                         }
+                     }
+                     self.fetch_split_tail = true;
+@@ -4468,26 +4611,56 @@ impl RenderCommandEncoder {
+                     if index_count == 3 {
+                         self.draw_one((topology, restart), call, instances, false)?;
+                     } else {
++                        let mut batches = [(0u32, 0u32); crate::fetch_batch::MAX_BATCH_TRIANGLES as usize];
++                        let planned = position_source
++                            .and_then(|source| self.plan_fetch_batches(source, call, &mut batches));
+                         self.order_fetch_split(fetch_split_tail)?;
+                         let size = match indices.index_type {
+                             IndexType::UInt16 => 2,
+                             IndexType::UInt32 => 4,
+                         };
+-                        for offset in (0..index_count).step_by(3) {
+-                            let indices = IndexBuffer {
+-                                offset: indices.offset + u64::from(offset) * size,
+-                                ..indices
+-                            };
+-                            self.draw_one(
+-                                (topology, restart),
+-                                Call::Indexed {
+-                                    index_count: 3,
+-                                    indices,
+-                                    base_vertex,
+-                                },
+-                                instances,
+-                                false,
+-                            )?;
++                        if let Some(batch_count) = planned {
++                            for &(tri_start, tri_count) in &batches[..batch_count] {
++                                let indices = IndexBuffer {
++                                    offset: indices.offset + u64::from(tri_start * 3) * size,
++                                    ..indices
++                                };
++                                self.draw_one(
++                                    (topology, restart),
++                                    Call::Indexed {
++                                        index_count: tri_count * 3,
++                                        indices,
++                                        base_vertex,
++                                    },
++                                    instances,
++                                    false,
++                                )?;
++                                if tri_count > 1 {
++                                    let building = self.building();
++                                    building.count(Metric::FetchBatchedDraws);
++                                    building.count_by(
++                                        Metric::FetchTrianglesCoalesced,
++                                        u64::from(tri_count - 1),
++                                    );
++                                }
++                            }
++                        } else {
++                            for offset in (0..index_count).step_by(3) {
++                                let indices = IndexBuffer {
++                                    offset: indices.offset + u64::from(offset) * size,
++                                    ..indices
++                                };
++                                self.draw_one(
++                                    (topology, restart),
++                                    Call::Indexed {
++                                        index_count: 3,
++                                        indices,
++                                        base_vertex,
++                                    },
++                                    instances,
++                                    false,
++                                )?;
++                            }
+                         }
+                     }
+                     self.fetch_split_tail = true;
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index 6847d673025d420cdd7b626e3f79f8cc66a5bd9a..a638b61a0ab5edd2b6f693e87fd5e6caf891db12 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -1796,6 +1796,96 @@ define <{ <4 x i32>, <4 x i32> }> @fetch_mixed(<4 x i32> %in_place, <4 x i32> %s
+             );
+         });
+     }
++
++    /// A 6-vertex (2-triangle) non-overlapping UI quad fetch draw batches into one draw call and
++    /// one `BY_REGION` barrier instead of 2 draws and 2 barriers, counting 1 batched draw and 1
++    /// coalesced triangle while producing exact pixel output.
++    #[test]
++    fn disjoint_quad_fetch_draw_batches_into_one_draw_and_one_barrier() {
++        let Some(d) = fetching(
++            "exf_fetch_count",
++            "exf_fetch_count",
++            PixelFormat::RGBA32Uint,
++        ) else {
++            return;
++        };
++        each_device(Label::FetchOverlapping, |name, _, device| {
++            if device.core().feedback_loop || device.core().raster_order {
++                return;
++            }
++            device
++                .grant_indices(IndexClass::Texture, 4096, 1)
++                .expect("a texture index");
++            let color = readable(&device, PixelFormat::RGBA32Uint, 1, 4096);
++            if !color.takes_input() {
++                return;
++            }
++            let state = state(name, &device, &d);
++            let queue = device.new_command_queue(4).expect("a queue");
++            let mut buffers = Buffers::new(&device);
++            let quad: [f32; 12] = [
++                -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, // T0
++                1.0, -1.0, 1.0, 1.0, -1.0, 1.0, // T1 (shared diagonal, disjoint interiors)
++            ];
++            let colors_buf = buffers.of(&device, &floats(&[0.0; 24]));
++            let upload = queue.command_buffer().expect("a command buffer");
++            (upload.record_for_test(&[], |_, _| {})).expect("upload");
++            run(name, &upload);
++            settled(&device);
++
++            let counters = device.counters();
++            let before = counters.metrics();
++            let mut rp = RenderPassDescriptor::default();
++            rp.color_attachments[0].texture = Some(color.clone());
++            rp.color_attachments[0].load_action = LoadAction::Clear;
++            rp.color_attachments[0].clear_color = ClearColor {
++                red: 0.0,
++                green: 0.0,
++                blue: 0.0,
++                alpha: 1.0,
++            };
++            let cb = queue.command_buffer().expect("a command buffer");
++            let mut enc = cb.render_command_encoder(&rp).expect("encoder");
++            enc.set_vertex_bytes(&floats(&quad), 0).expect("quad bytes");
++            enc.set_vertex_buffer(Some(&colors_buf), 0, 1).expect("col");
++            enc.set_render_pipeline_state(&state).expect("pso");
++            enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0)
++                .expect("disjoint quad fetch");
++            enc.end_encoding();
++            run(name, &cb);
++            let after = counters.metrics();
++
++            assert_eq!(
++                after.attachment_in_place_reads - before.attachment_in_place_reads,
++                1,
++                "{name}: 6-vertex disjoint quad emits 1 draw"
++            );
++            assert_eq!(
++                after.in_pass_barriers - before.in_pass_barriers,
++                1,
++                "{name}: 6-vertex disjoint quad emits 1 BY_REGION barrier"
++            );
++            assert_eq!(
++                after.fetch_batched_draws - before.fetch_batched_draws,
++                1,
++                "{name}: 1 batched fetch draw"
++            );
++            assert_eq!(
++                after.fetch_triangles_coalesced - before.fetch_triangles_coalesced,
++                1,
++                "{name}: 1 triangle coalesced"
++            );
++            let texel: Vec<u8> = [1u32, 2, 3, 7]
++                .into_iter()
++                .flat_map(u32::to_le_bytes)
++                .collect();
++            assert_eq!(
++                read(&color, 16),
++                texel.repeat((SIDE * SIDE) as usize),
++                "{name}: every pixel fetched once"
++            );
++        });
++    }
+ }
+ 
+ #[test]
+@@ -1828,3 +1918,269 @@ fn fetch_split_restarts_gated_to_qualcomm_or_override() {
+         Some(OsStr::new("0"))
+     ));
+ }
++
++#[test]
++fn quad_disjoint_fast_path_batches_into_one_draw() {
++    use crate::fetch_batch::{
++        decode_direct_triangles, decode_indexed_triangles, plan_batches, HostBytesView,
++        PositionFormat, Tri2D, MAX_BATCH_TRIANGLES,
++    };
++    use crate::IndexType;
++
++    // Direct 6-vertex quad sharing diagonal (1, -1) -- (-1, 1).
++    let quad: [f32; 12] = [
++        -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, // T0
++        1.0, -1.0, 1.0, 1.0, -1.0, 1.0, // T1
++    ];
++    let bytes: Vec<u8> = quad.iter().flat_map(|f| f.to_le_bytes()).collect();
++    let zero = Tri2D::from_ndc([0.0, 0.0], [0.0, 0.0], [0.0, 0.0]).unwrap();
++    let mut tris = [zero; MAX_BATCH_TRIANGLES as usize];
++    let count = decode_direct_triangles(
++        HostBytesView::from_slice(&bytes),
++        0,
++        2,
++        0,
++        8,
++        PositionFormat::Float2,
++        Some(1.0),
++        &mut tris,
++    )
++    .expect("decode quad");
++    assert_eq!(count, 2);
++
++    let mut batches = [(0u32, 0u32); MAX_BATCH_TRIANGLES as usize];
++    let n = plan_batches(&tris[..count], &mut batches);
++    assert_eq!(&batches[..n], &[(0, 2)]);
++
++    // Indexed 6-index quad with UInt16 indices and positive base_vertex.
++    let verts: [f32; 10] = [
++        99.0, 99.0, // dummy vertex 0 (skipped by base_vertex = 1)
++        -1.0, -1.0, // 1
++        1.0, -1.0, // 2
++        -1.0, 1.0, // 3
++        1.0, 1.0, // 4
++    ];
++    let vbytes: Vec<u8> = verts.iter().flat_map(|f| f.to_le_bytes()).collect();
++    let idxs: [u16; 6] = [0, 1, 2, 1, 3, 2];
++    let ibytes: Vec<u8> = idxs.iter().flat_map(|i| i.to_le_bytes()).collect();
++    let count = decode_indexed_triangles(
++        HostBytesView::from_slice(&vbytes),
++        HostBytesView::from_slice(&ibytes),
++        IndexType::UInt16,
++        1,
++        2,
++        0,
++        8,
++        PositionFormat::Float2,
++        Some(1.0),
++        &mut tris,
++    )
++    .expect("decode indexed quad");
++    let n = plan_batches(&tris[..count], &mut batches);
++    assert_eq!(&batches[..n], &[(0, 2)]);
++}
++
++#[test]
++fn overlapping_triangles_split_into_separate_batches() {
++    use crate::fetch_batch::{plan_batches, Tri2D, MAX_BATCH_TRIANGLES};
++
++    let mut batches = [(0u32, 0u32); MAX_BATCH_TRIANGLES as usize];
++
++    // Identical full-screen triangles (same geometry as overlapping_fetches_in_one_draw).
++    let whole = Tri2D::from_ndc([-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]).unwrap();
++    let n = plan_batches(&[whole, whole], &mut batches);
++    assert_eq!(&batches[..n], &[(0, 1), (1, 1)]);
++
++    // Partially overlapping triangles.
++    let a = Tri2D::from_ndc([-1.0, -1.0], [0.5, -1.0], [-1.0, 0.5]).unwrap();
++    let b = Tri2D::from_ndc([-0.5, -0.5], [1.0, -0.5], [-0.5, 1.0]).unwrap();
++    let n = plan_batches(&[a, b], &mut batches);
++    assert_eq!(&batches[..n], &[(0, 1), (1, 1)]);
++
++    // Degenerate zero-area triangle conservatively splits.
++    let deg = Tri2D::from_ndc([0.0, 0.0], [1.0, 0.0], [0.5, 0.0]).unwrap();
++    let n = plan_batches(&[a, deg], &mut batches);
++    assert_eq!(&batches[..n], &[(0, 1), (1, 1)]);
++}
++
++#[test]
++fn multi_triangle_batcher_coalesces_disjoint_runs_and_respects_limit() {
++    use crate::fetch_batch::{
++        decode_direct_triangles, plan_batches, HostBytesView, PositionFormat, Tri2D,
++        MAX_BATCH_TRIANGLES,
++    };
++
++    // 64 disjoint triangles in an 8x4 grid of quads -> 1 batch of 64.
++    let mut grid = Vec::with_capacity(64);
++    for row in 0..4 {
++        for col in 0..8 {
++            let x0 = -1.0 + f64::from(col) * 0.25;
++            let x1 = x0 + 0.25;
++            let y0 = -1.0 + f64::from(row) * 0.5;
++            let y1 = y0 + 0.5;
++            grid.push(Tri2D::from_ndc([x0, y0], [x1, y0], [x0, y1]).unwrap());
++            grid.push(Tri2D::from_ndc([x1, y0], [x1, y1], [x0, y1]).unwrap());
++        }
++    }
++    assert_eq!(grid.len(), 64);
++    let mut batches = [(0u32, 0u32); MAX_BATCH_TRIANGLES as usize];
++    let n = plan_batches(&grid, &mut batches);
++    assert_eq!(&batches[..n], &[(0, 64)]);
++
++    // Mixed: [T0, T1 (disjoint from T0), T2 (overlaps T0), T3 (disjoint from T2)]
++    // -> batch 0: (0, 2), batch 1: (2, 2).
++    let mixed = [grid[0], grid[1], grid[0], grid[2]];
++    let n = plan_batches(&mixed, &mut batches);
++    assert_eq!(&batches[..n], &[(0, 2), (2, 2)]);
++
++    // Over the CPU inspection limit (> 64 triangles) -> returns None to fall back.
++    let big = vec![0u8; 65 * 3 * 8];
++    let zero = Tri2D::from_ndc([0.0, 0.0], [0.0, 0.0], [0.0, 0.0]).unwrap();
++    let mut tris = [zero; MAX_BATCH_TRIANGLES as usize];
++    assert!(decode_direct_triangles(
++        HostBytesView::from_slice(&big),
++        0,
++        MAX_BATCH_TRIANGLES + 1,
++        0,
++        8,
++        PositionFormat::Float2,
++        Some(1.0),
++        &mut tris,
++    )
++    .is_none());
++}
++
++#[test]
++fn detects_passthrough_vertex_shaders_and_rejects_transformed_ones() {
++    use crate::fetch_batch::{
++        detect_passthrough_position, PositionFormat, PositionSource, VertexAttrInfo,
++    };
++    use crate::pipeline::FieldValue;
++    use crate::render::{DrawPlace, VERTEX};
++    use ash::vk;
++    use metal2vulkan::pipeline::VertexStride;
++
++    fn inst(op: u16, operands: &[u32]) -> Vec<u32> {
++        let mut out = Vec::with_capacity(1 + operands.len());
++        out.push((((1 + operands.len()) as u32) << 16) | u32::from(op));
++        out.extend_from_slice(operands);
++        out
++    }
++
++    // 1. Fixed-function [[stage_in]] Location 0 (vec2<f32>) -> Position (x, y, 0.0, 1.0).
++    let mut spv = vec![0x0723_0203, 0x0001_0500, 0, 32, 0];
++    spv.extend(inst(15, &[0, 10, 0x006e_6961, 4, 5])); // OpEntryPoint Vertex %10 "ain"
++    spv.extend(inst(71, &[4, 30, 0])); // OpDecorate %4 Location 0
++    spv.extend(inst(71, &[5, 11, 0])); // OpDecorate %5 BuiltIn Position
++    spv.extend(inst(22, &[1, 32])); // %1 = float
++    spv.extend(inst(23, &[2, 1, 2])); // %2 = vec2<float>
++    spv.extend(inst(23, &[3, 1, 4])); // %3 = vec4<float>
++    spv.extend(inst(32, &[6, 1, 2])); // %6 = ptr Input vec2
++    spv.extend(inst(32, &[7, 3, 3])); // %7 = ptr Output vec4
++    spv.extend(inst(43, &[1, 8, 0.0f32.to_bits()])); // %8 = 0.0
++    spv.extend(inst(43, &[1, 9, 1.0f32.to_bits()])); // %9 = 1.0
++    spv.extend(inst(59, &[6, 4, 1])); // %4 = OpVariable Input
++    spv.extend(inst(59, &[7, 5, 3])); // %5 = OpVariable Output
++    spv.extend(inst(54, &[1, 10, 0, 1])); // OpFunction %10
++    spv.extend(inst(61, &[2, 11, 4])); // %11 = OpLoad %2 %4
++    spv.extend(inst(80, &[3, 12, 11, 8, 9])); // %12 = OpCompositeConstruct %3 %11 %8 %9
++    spv.extend(inst(62, &[5, 12])); // OpStore %5 %12
++    spv.extend(inst(56, &[])); // OpFunctionEnd
++
++    let attrs = [VertexAttrInfo {
++        location: 0,
++        buffer_index: 2,
++        offset: 4,
++        stride: VertexStride::Static(16),
++        format: vk::Format::R32G32_SFLOAT,
++        vertex_rate: true,
++    }];
++    let detected = detect_passthrough_position(&spv, &attrs, &[]);
++    assert_eq!(
++        detected,
++        Some(PositionSource::VertexAttribute {
++            buffer_index: 2,
++            offset: 4,
++            stride: VertexStride::Static(16),
++            format: PositionFormat::Float2,
++            const_w: Some(1.0),
++        })
++    );
++
++    // 2. Non-passthrough shader (adds a constant to x via OpFAdd = 129) must return None.
++    let mut transformed = vec![0x0723_0203, 0x0001_0500, 0, 32, 0];
++    transformed.extend(inst(15, &[0, 10, 0x006e_6961, 4, 5]));
++    transformed.extend(inst(71, &[4, 30, 0]));
++    transformed.extend(inst(71, &[5, 11, 0]));
++    transformed.extend(inst(22, &[1, 32]));
++    transformed.extend(inst(23, &[2, 1, 2]));
++    transformed.extend(inst(23, &[3, 1, 4]));
++    transformed.extend(inst(32, &[6, 1, 2]));
++    transformed.extend(inst(32, &[7, 3, 3]));
++    transformed.extend(inst(43, &[1, 8, 0.0f32.to_bits()]));
++    transformed.extend(inst(43, &[1, 9, 1.0f32.to_bits()]));
++    transformed.extend(inst(59, &[6, 4, 1]));
++    transformed.extend(inst(59, &[7, 5, 3]));
++    transformed.extend(inst(54, &[1, 10, 0, 1]));
++    transformed.extend(inst(61, &[2, 11, 4]));
++    transformed.extend(inst(81, &[1, 13, 11, 0])); // x
++    transformed.extend(inst(81, &[1, 14, 11, 1])); // y
++    transformed.extend(inst(129, &[1, 15, 13, 9])); // OpFAdd x + 1.0
++    transformed.extend(inst(80, &[3, 12, 15, 14, 8, 9]));
++    transformed.extend(inst(62, &[5, 12]));
++    transformed.extend(inst(56, &[]));
++    assert_eq!(detect_passthrough_position(&transformed, &attrs, &[]), None);
++
++    // 3. Buffer-indexed passthrough (PhysicalStorageBuffer + PushConstant + VertexIndex).
++    let mut psb = vec![0x0723_0203, 0x0001_0500, 0, 40, 0];
++    psb.extend(inst(15, &[0, 20, 0x006e_6961, 10, 11]));
++    psb.extend(inst(71, &[10, 11, 42])); // %10 BuiltIn VertexIndex
++    psb.extend(inst(71, &[11, 11, 0])); // %11 BuiltIn Position
++    psb.extend(inst(72, &[12, 0, 35, 0])); // push struct member 0 Offset 0
++    psb.extend(inst(21, &[1, 32, 0])); // %1 = u32
++    psb.extend(inst(21, &[2, 64, 0])); // %2 = u64
++    psb.extend(inst(22, &[3, 32])); // %3 = f32
++    psb.extend(inst(23, &[4, 3, 2])); // %4 = vec2<f32>
++    psb.extend(inst(23, &[5, 3, 4])); // %5 = vec4<f32>
++    psb.extend(inst(30, &[12, 2])); // %12 = struct { u64 }
++    psb.extend(inst(32, &[13, 9, 12])); // %13 = ptr PushConstant %12
++    psb.extend(inst(32, &[14, 9, 2])); // %14 = ptr PushConstant u64
++    psb.extend(inst(32, &[15, 1, 1])); // %15 = ptr Input u32
++    psb.extend(inst(32, &[16, 3, 5])); // %16 = ptr Output vec4
++    psb.extend(inst(32, &[17, 5349, 4])); // %17 = ptr PhysicalStorageBuffer vec2
++    psb.extend(inst(43, &[1, 6, 0])); // %6 = 0u32
++    psb.extend(inst(43, &[2, 7, 3, 0])); // %7 = 3u64 (shift left by 3 -> stride 8)
++    psb.extend(inst(43, &[3, 8, 0.0f32.to_bits()]));
++    psb.extend(inst(43, &[3, 9, 1.0f32.to_bits()]));
++    psb.extend(inst(59, &[15, 10, 1])); // VertexIndex
++    psb.extend(inst(59, &[16, 11, 3])); // Position
++    psb.extend(inst(59, &[13, 18, 9])); // PushConstant block
++    psb.extend(inst(54, &[3, 20, 0, 3]));
++    psb.extend(inst(65, &[14, 21, 18, 6])); // AccessChain pc.0
++    psb.extend(inst(61, &[2, 22, 21])); // base_addr
++    psb.extend(inst(61, &[1, 23, 10])); // vid
++    psb.extend(inst(113, &[2, 24, 23])); // u64(vid)
++    psb.extend(inst(196, &[2, 25, 24, 7])); // vid << 3
++    psb.extend(inst(128, &[2, 26, 22, 25])); // base_addr + (vid << 3)
++    psb.extend(inst(120, &[17, 27, 26])); // ConvertUToPtr
++    psb.extend(inst(61, &[4, 28, 27])); // load vec2
++    psb.extend(inst(80, &[5, 29, 28, 8, 9])); // vec4(v2, 0.0, 1.0)
++    psb.extend(inst(62, &[11, 29])); // store Position
++    psb.extend(inst(56, &[]));
++
++    let fields = [(
++        DrawPlace::Push(0),
++        VERTEX,
++        FieldValue::BufferAddress { slot: 0, mask: 0 },
++    )];
++    assert_eq!(
++        detect_passthrough_position(&psb, &[], &fields),
++        Some(PositionSource::VertexBuffer {
++            buffer_index: 0,
++            byte_offset: 0,
++            stride: 8,
++            format: PositionFormat::Float2,
++            const_w: Some(1.0),
++        })
++    );
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+index e932be642cf9d29851262a96387953a587eaf1fd..1cb562e98839bdd56a205824341341da5f130e75 100644
+--- a/crates/metal2vulkan-runtime/src/tests/indirect.rs
++++ b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+@@ -130,6 +130,7 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
+         reads_primitive_id: false,
+         reads_draw_bases: false,
+         stencil_bit: None,
++        position_source: None,
+     }
+ }
+ 
