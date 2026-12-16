@@ -100,6 +100,17 @@ public class GpuDriverTest {
             if (Gpu.effectivePeak(0f, 1, false) != 0f) throw new AssertionError("One UI Adaptive");
             if (Gpu.effectivePeak(0f, 2, false) != 0f) throw new AssertionError("One UI High");
             if (Gpu.effectivePeak(0f, 1, true) != 60f) throw new AssertionError("saver caps Adaptive");
+            if (!Gpu.hostFlags(home).isEmpty()) throw new AssertionError("missing gpu-host.args");
+            File argsFile = new File(home, "gpu-host.args");
+            try {
+                Files.write(argsFile.toPath(), Arrays.asList(""));
+                if (!Gpu.hostFlags(home).isEmpty()) throw new AssertionError("empty gpu-host.args");
+                Files.write(argsFile.toPath(), Arrays.asList("-v", "--trace"));
+                if (!Gpu.hostFlags(home).equals(Arrays.asList("-v", "--trace")))
+                    throw new AssertionError("populated gpu-host.args");
+            } finally {
+                Files.deleteIfExists(argsFile.toPath());
+            }
         } finally {
             for (File f = isp; !f.equals(home); f = f.getParentFile()) Files.deleteIfExists(f.toPath());
             Files.deleteIfExists(log.toPath());
