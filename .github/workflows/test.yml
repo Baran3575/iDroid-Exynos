@@ -166,34 +166,34 @@ jobs:
         run: |
           mkdir -p build/host/java-classes
           javac --release 8 -encoding UTF-8 -Xlint:all -Xlint:-options -d build/host/java-classes \
-            app/src/dev/idroid/panel/PhoneDisplay.java tests/android/PhoneDisplayTest.java \
-            app/src/dev/idroid/panel/PosterCache.java tests/android/PosterCacheTest.java \
-            app/src/dev/idroid/panel/MacDesktop.java tests/android/MacDesktopTest.java \
-            app/src/dev/idroid/panel/ScrollPacing.java tests/android/ScrollPacingTest.java \
-            app/src/dev/idroid/panel/MacKeyMap.java tests/android/MacKeyMapTest.java \
+            app/src/dev/idroid/exynos/PhoneDisplay.java tests/android/PhoneDisplayTest.java \
+            app/src/dev/idroid/exynos/PosterCache.java tests/android/PosterCacheTest.java \
+            app/src/dev/idroid/exynos/MacDesktop.java tests/android/MacDesktopTest.java \
+            app/src/dev/idroid/exynos/ScrollPacing.java tests/android/ScrollPacingTest.java \
+            app/src/dev/idroid/exynos/MacKeyMap.java tests/android/MacKeyMapTest.java \
             tests/host/MacKeyMapCharTest.java \
-            app/src/dev/idroid/panel/ExternalTrackpad.java tests/android/ExternalTrackpadTest.java \
-            app/src/dev/idroid/panel/AvcProtocol.java tests/android/AvcProtocolTest.java \
-            app/src/dev/idroid/panel/TorchLinkState.java tests/host/TorchLinkTest.java \
-            app/src/dev/idroid/panel/FirmwareChunkLog.java tests/host/FirmwareChunkLogTest.java \
-            app/src/dev/idroid/panel/FirmwareConnections.java tests/host/FirmwareConnectionsTest.java \
-            app/src/dev/idroid/panel/IpaPayload.java app/src/dev/idroid/panel/IpaSpace.java \
+            app/src/dev/idroid/exynos/ExternalTrackpad.java tests/android/ExternalTrackpadTest.java \
+            app/src/dev/idroid/exynos/AvcProtocol.java tests/android/AvcProtocolTest.java \
+            app/src/dev/idroid/exynos/TorchLinkState.java tests/host/TorchLinkTest.java \
+            app/src/dev/idroid/exynos/FirmwareChunkLog.java tests/host/FirmwareChunkLogTest.java \
+            app/src/dev/idroid/exynos/FirmwareConnections.java tests/host/FirmwareConnectionsTest.java \
+            app/src/dev/idroid/exynos/IpaPayload.java app/src/dev/idroid/exynos/IpaSpace.java \
             tests/host/IpaSpaceTest.java tests/host/IpaPayloadTest.java \
-            app/src/dev/idroid/panel/InstallJobs.java tests/host/InstallJobsTest.java \
-            app/src/dev/idroid/panel/MotionAxes.java tests/host/MotionAxesTest.java \
-            app/src/dev/idroid/panel/BundleAssets.java tests/host/BundleAssetsTest.java \
-            app/src/dev/idroid/panel/FirmwareRange.java tests/host/FirmwareRangeTest.java \
-            app/src/dev/idroid/panel/PanelOutbox.java tests/host/PanelOutboxTest.java \
-            app/src/dev/idroid/panel/OrientationLockSyncState.java tests/host/OrientationLockSyncTest.java \
-            app/src/dev/idroid/panel/IosFileTree.java tests/host/IosFileTreeTest.java \
-            app/src/dev/idroid/panel/FirmwareStaging.java tests/host/FirmwareStagingTest.java \
-            app/src/dev/idroid/panel/AppCrashes.java tests/android/AppCrashesTest.java \
-            app/src/dev/idroid/panel/BootStats.java tests/android/BootStatsTest.java \
-            app/src/dev/idroid/panel/CameraYuv.java tests/android/CameraYuvTest.java \
-            app/src/dev/idroid/panel/ExitSummary.java tests/android/ExitSummaryTest.java \
-            app/src/dev/idroid/panel/HapticDetector.java tests/android/HapticDetectorTest.java \
-            app/src/dev/idroid/panel/NetworkReport.java tests/android/NetworkReportTest.java \
-            app/src/dev/idroid/panel/NetworkSummary.java tests/host/NetworkSummaryTest.java
+            app/src/dev/idroid/exynos/InstallJobs.java tests/host/InstallJobsTest.java \
+            app/src/dev/idroid/exynos/MotionAxes.java tests/host/MotionAxesTest.java \
+            app/src/dev/idroid/exynos/BundleAssets.java tests/host/BundleAssetsTest.java \
+            app/src/dev/idroid/exynos/FirmwareRange.java tests/host/FirmwareRangeTest.java \
+            app/src/dev/idroid/exynos/PanelOutbox.java tests/host/PanelOutboxTest.java \
+            app/src/dev/idroid/exynos/OrientationLockSyncState.java tests/host/OrientationLockSyncTest.java \
+            app/src/dev/idroid/exynos/IosFileTree.java tests/host/IosFileTreeTest.java \
+            app/src/dev/idroid/exynos/FirmwareStaging.java tests/host/FirmwareStagingTest.java \
+            app/src/dev/idroid/exynos/AppCrashes.java tests/android/AppCrashesTest.java \
+            app/src/dev/idroid/exynos/BootStats.java tests/android/BootStatsTest.java \
+            app/src/dev/idroid/exynos/CameraYuv.java tests/android/CameraYuvTest.java \
+            app/src/dev/idroid/exynos/ExitSummary.java tests/android/ExitSummaryTest.java \
+            app/src/dev/idroid/exynos/HapticDetector.java tests/android/HapticDetectorTest.java \
+            app/src/dev/idroid/exynos/NetworkReport.java tests/android/NetworkReportTest.java \
+            app/src/dev/idroid/exynos/NetworkSummary.java tests/host/NetworkSummaryTest.java
           for cls in PhoneDisplayTest PosterCacheTest MacDesktopTest ScrollPacingTest MacKeyMapTest \
                      ExternalTrackpadTest AvcProtocolTest TorchLinkTest FirmwareChunkLogTest \
                      FirmwareConnectionsTest IpaSpaceTest IpaPayloadTest \
@@ -201,7 +201,7 @@ jobs:
                      OrientationLockSyncTest IosFileTreeTest FirmwareStagingTest AppCrashesTest \
                      BootStatsTest CameraYuvTest ExitSummaryTest HapticDetectorTest NetworkReportTest \
                      NetworkSummaryTest MacKeyMapCharTest; do
-            java -cp build/host/java-classes "dev.idroid.panel.$cls"
+            java -cp build/host/java-classes "dev.idroid.exynos.$cls"
           done
 
   build-ikernel:
