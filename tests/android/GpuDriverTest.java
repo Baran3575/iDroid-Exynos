@@ -95,6 +95,17 @@ public class GpuDriverTest {
             if (!Gpu.preferTurnip(home, "current", Device.PHONE)) throw new AssertionError("remembered");
             Files.write(driver.toPath(), Arrays.asList("panvk", "current"));
             if (Gpu.preferTurnip(home, "current", Device.PHONE)) throw new AssertionError("panvk");
+            if (!Gpu.hostFlags(home).isEmpty()) throw new AssertionError("missing gpu-host.args");
+            File argsFile = new File(home, "gpu-host.args");
+            try {
+                Files.write(argsFile.toPath(), Arrays.asList(""));
+                if (!Gpu.hostFlags(home).isEmpty()) throw new AssertionError("empty gpu-host.args");
+                Files.write(argsFile.toPath(), Arrays.asList("-v", "--trace"));
+                if (!Gpu.hostFlags(home).equals(Arrays.asList("-v", "--trace")))
+                    throw new AssertionError("populated gpu-host.args");
+            } finally {
+                Files.deleteIfExists(argsFile.toPath());
+            }
         } finally {
             for (File f = isp; !f.equals(home); f = f.getParentFile()) Files.deleteIfExists(f.toPath());
             Files.deleteIfExists(log.toPath());
