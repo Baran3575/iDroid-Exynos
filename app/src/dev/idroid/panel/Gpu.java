@@ -673,7 +673,6 @@ final class Gpu {
         return allowed;
     }
 
-<<<<<<< HEAD
     /** Clear compiled pipeline/shader caches when the APK, GPU binaries, or OS fingerprint changes. */
     private static void invalidateStaleCache(Context c, File dir, File host, File bundleDst) {
         File bundleBin = new File(bundleDst, "reims-graphics");
