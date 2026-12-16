@@ -502,7 +502,7 @@ index 1c46ca3b25a1af7f3a2da5fe27b163d00d5fe13f..f4b074a71552c7e10db4533b9d9855d6
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 7123a9449efd6e010f71171cc3d72a0fd3a31a51..5875741fb61b82a400b4358fc312b9d7cbe91521 100644
+index 1691d71a5a3e95dac7651583adbec4b0ba5dfbfc..b0a7cedfc0897542c4cff4e5574a13f751e0a7cb 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -10,9 +10,9 @@
@@ -518,7 +518,7 @@ index 7123a9449efd6e010f71171cc3d72a0fd3a31a51..5875741fb61b82a400b4358fc312b9d7
  //!
  //! The pass orders itself as a blit's copy does. Its first barrier runs it after every earlier
  //! command, makes their writes visible to it, and moves each attachment whose home is
-@@ -1329,7 +1329,7 @@ fn begin(
+@@ -1352,7 +1352,7 @@ fn begin(
      let can_upgrade_own_inputs =
          !core.feedback_loop && crate::render_pass::can_defer_own_inputs(core, &pass, descriptor);
      if !core.feedback_loop && !can_upgrade_own_inputs {
@@ -527,7 +527,7 @@ index 7123a9449efd6e010f71171cc3d72a0fd3a31a51..5875741fb61b82a400b4358fc312b9d7
      }
      // The attachments, and where the pass resolves the resolve textures, which the pass writes:
      // a pass that resolves nothing walks no resolve.
-@@ -1589,12 +1589,18 @@ fn begin(
+@@ -1612,12 +1612,18 @@ fn begin(
      if let Some(trace) = building.pass_trace() {
          trace.render(device, command, &pass, descriptor);
      }
@@ -552,7 +552,7 @@ index 7123a9449efd6e010f71171cc3d72a0fd3a31a51..5875741fb61b82a400b4358fc312b9d7
          return Ok(Recording {
              pass,
              command: secondary,
-@@ -3088,7 +3094,11 @@ impl RenderCommandEncoder {
+@@ -3117,7 +3123,11 @@ impl RenderCommandEncoder {
      ///
      /// Err: as [`set_color_store_action`](Self::set_color_store_action).
      pub fn set_depth_store_action(&mut self, action: StoreAction) -> Result<(), Error> {
@@ -565,7 +565,7 @@ index 7123a9449efd6e010f71171cc3d72a0fd3a31a51..5875741fb61b82a400b4358fc312b9d7
      }
  
      /// `setStencilStoreAction:`: the store action of the stencil attachment, as
-@@ -3096,7 +3106,11 @@ impl RenderCommandEncoder {
+@@ -3125,7 +3135,11 @@ impl RenderCommandEncoder {
      ///
      /// Err: as [`set_color_store_action`](Self::set_color_store_action).
      pub fn set_stencil_store_action(&mut self, action: StoreAction) -> Result<(), Error> {
@@ -578,7 +578,7 @@ index 7123a9449efd6e010f71171cc3d72a0fd3a31a51..5875741fb61b82a400b4358fc312b9d7
      }
  
      /// `memoryBarrierWithScope:afterStages:beforeStages:` and
-@@ -3406,6 +3420,9 @@ impl RenderCommandEncoder {
+@@ -3524,6 +3538,9 @@ impl RenderCommandEncoder {
          if (moves.iter()).any(|m| self.pass.clears(m.moved.image)) {
              self.rendering()?;
          }
@@ -588,7 +588,7 @@ index 7123a9449efd6e010f71171cc3d72a0fd3a31a51..5875741fb61b82a400b4358fc312b9d7
          let mut images = Vec::new();
          for m in &moves {
              let Moved {
-@@ -6297,15 +6314,14 @@ impl RenderCommandEncoder {
+@@ -6471,15 +6488,14 @@ impl RenderCommandEncoder {
          self.command = primary;
          let device = &self.core.device;
          if ready {
