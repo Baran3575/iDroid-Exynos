@@ -24,7 +24,7 @@ is below `metal2vulkan-runtime`'s Vulkan 1.3 floor (e.g. Vulkan 1.1.177).
    via `AImage_deleteAsync` without publishing) before handing the buffer to the app,
    avoiding black frames on MediaTek SurfaceFlinger while keeping hardware AFBC enabled on
    internal offscreen render targets.
-4. **Runtime tuning (`app/src/dev/idroid/panel/Gpu.java`):**
+4. **Runtime tuning (`app/src/dev/idroid/exynos/Gpu.java`):**
    - Keeps refresh rate at 60 Hz only when running under `M2V_SMALL_FLOOR=1` (e.g. 2-core
      Mali-G57); GPUs that pass the standard floor keep native high refresh rates (e.g. 120 Hz).
    - Enables Mesa's size-bounded disk shader cache (`MESA_SHADER_CACHE_DIR`, 512 MiB) and

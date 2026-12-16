@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-package dev.idroid.panel;
+package dev.idroid.exynos;
 
 // Run with the built app classes and the platform android.jar on the classpath.
 public final class InstallHistoryTest {

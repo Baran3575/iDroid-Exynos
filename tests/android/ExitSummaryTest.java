@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package dev.idroid.panel;
+package dev.idroid.exynos;
 
 public class ExitSummaryTest {
     public static void main(String[] args) {
