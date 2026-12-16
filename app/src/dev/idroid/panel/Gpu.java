@@ -661,7 +661,8 @@ final class Gpu {
         float active = now.getRefreshRate();
         if (external) return saver ? Math.min(active, 60f) : active;
         float peak = Settings.System.getFloat(c.getContentResolver(), "peak_refresh_rate", 0);
-        if (saver) peak = Math.min(peak == 0 ? 60 : peak, 60);
+        int oneUiMode = Settings.Secure.getInt(c.getContentResolver(), "refresh_rate_mode", -1);
+        peak = effectivePeak(peak, oneUiMode, saver);
         float allowed = 0;
         // No known cap (no setting): keep the fastest mode at this resolution, as
         // before. With a cap but no mode fitting under it, clamp to the cap.
@@ -705,6 +706,14 @@ final class Gpu {
             }
         }
         f.delete();
+    }
+
+    /** Resolves effective peak refresh rate from peak_refresh_rate, One UI refresh_rate_mode, and battery saver. */
+    static float effectivePeak(float peak, int oneUiMode, boolean saver) {
+        // Samsung One UI refresh_rate_mode: 0 = Standard (60 Hz), 1 = Adaptive, 2 = High.
+        if (oneUiMode == 0) peak = Math.min(peak == 0 ? 60 : peak, 60);
+        if (saver) peak = Math.min(peak == 0 ? 60 : peak, 60);
+        return peak;
     }
 
     /** The bundle's files (those under `from` in the package) into `to`, where they differ; false where the package has none. */

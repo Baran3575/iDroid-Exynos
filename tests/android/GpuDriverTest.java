@@ -95,6 +95,11 @@ public class GpuDriverTest {
             if (!Gpu.preferTurnip(home, "current", Device.PHONE)) throw new AssertionError("remembered");
             Files.write(driver.toPath(), Arrays.asList("panvk", "current"));
             if (Gpu.preferTurnip(home, "current", Device.PHONE)) throw new AssertionError("panvk");
+            if (Gpu.effectivePeak(0f, 0, false) != 60f) throw new AssertionError("One UI Standard");
+            if (Gpu.effectivePeak(120f, 0, false) != 60f) throw new AssertionError("One UI Standard overrides peak");
+            if (Gpu.effectivePeak(0f, 1, false) != 0f) throw new AssertionError("One UI Adaptive");
+            if (Gpu.effectivePeak(0f, 2, false) != 0f) throw new AssertionError("One UI High");
+            if (Gpu.effectivePeak(0f, 1, true) != 60f) throw new AssertionError("saver caps Adaptive");
         } finally {
             for (File f = isp; !f.equals(home); f = f.getParentFile()) Files.deleteIfExists(f.toPath());
             Files.deleteIfExists(log.toPath());

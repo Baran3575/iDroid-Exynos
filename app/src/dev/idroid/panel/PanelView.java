@@ -409,12 +409,22 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         });
     }
 
+    private int lastSyncW = -1, lastSyncH = -1, lastSyncQuarterTurns = -1;
+    private boolean lastSyncPixelPerfect;
+
     /** Recomputes orientation from Android's Display and syncs layer transform + guest HID orientation. */
     void syncRotation() {
         if (watch || mac) return;
         int w = getWidth(), h = getHeight();
         int q = updateQuarterTurns(w, h);
         if (w > 0 && h > 0) {
+            boolean pp = pixelPerfect;
+            if (w == lastSyncW && h == lastSyncH && q == lastSyncQuarterTurns
+                    && pp == lastSyncPixelPerfect) return;
+            lastSyncW = w;
+            lastSyncH = h;
+            lastSyncQuarterTurns = q;
+            lastSyncPixelPerfect = pp;
             // Apply immediately for the current bounds (handles split-screen/PiP and 180-degree
             // flips where view dimensions stay unchanged). If Android still has a resize pending,
             // schedule a coalesced follow-up pass once layout settles.
@@ -1628,7 +1638,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (action == MotionEvent.ACTION_MOVE) {
             if (scroll.move(e.getX(), e.getY(), e.getEventTime())
                     && !saverOn && requestedHz >= 90 && hasWindowFocus())
-                DisplayLink.drag(this, requestedHz);
+                DisplayLink.drag(this, requestedHz, scroll.inAdaptiveRamp(e.getEventTime()));
         } else if (action == MotionEvent.ACTION_UP) {
             ViewConfiguration config = ViewConfiguration.get(getContext());
             velocity.computeCurrentVelocity(1000);
