@@ -660,12 +660,14 @@ final class FirmwareDownload {
             code = c.getResponseCode();
             if (code == 200) throw new Failed("the firmware on Apple's server has changed", false);
             if (code == 404 || code == 410) throw new Failed("the firmware is no longer on Apple's server (" + code + ")", false);
-            if (code == 416 && !FirmwareRange.unsatisfiedSameArchive(c.getHeaderField("Content-Range"), device.ipswSize))
+            if (code == 416 && !FirmwareRange.unsatisfiedSameArchive(
+                    FirmwareRange.singleContentRange(c.getHeaderFields()), device.ipswSize))
                 throw new Failed("the firmware on Apple's server is not the expected one", false);
             if (code == 501)
                 throw new Failed("HTTP 501: the server does not support this request. Try another network or a local IPSW.", false);
             if (code != 206) throw new IOException("HTTP " + code);
-            if (!FirmwareRange.sameArchive(c.getHeaderField("Content-Range"), device.ipswSize, from, to))
+            if (!FirmwareRange.sameArchive(FirmwareRange.singleContentRange(c.getHeaderFields()),
+                    device.ipswSize, from, to))
                 throw new Failed("the firmware on Apple's server is not the expected one", false);
             if (etag == null) etag = c.getHeaderField("ETag");
             return c;

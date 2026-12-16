@@ -162,6 +162,12 @@ void live_remove(ThreadHost* th) {
   }
 }
 
+bool live_has(const ThreadHost* th) {
+  for (auto& slot : g_live)
+    if (slot.load(std::memory_order_acquire) == th) return true;
+  return false;
+}
+
 ThreadHost* live_find(uint32_t port) {
   if (!port) return nullptr;
   for (auto& slot : g_live) {
@@ -867,6 +873,8 @@ void threads_retired_reset() {
     if (slot.load() != g_tls_th) slot.store(nullptr);
 }
 
+bool thread_registered(const ThreadHost* th) { return live_has(th); }
+
 ThreadHost* thread_prepare() {
   // 256 KiB, aligned to its size so the handler finds the block from sp.
   constexpr uint64_t kSize = ThreadHost::kStackSize;
@@ -1064,25 +1072,40 @@ bool probe_hit(ucontext_t* uc) {
   while (i < g_nprobes && m.pc != g_probes[i].addr && m.pc != g_probes[i].addr + 4) ++i;
   if (i == g_nprobes) return false;
 
-  // VTRegisterVideoDecoderWithInfo(codec, info, factory). Two threads can
-  // trap before either restores the instruction. Update each saved context
-  // before retrying, even if the other thread owns the patching step.
-  if (g_decoder_registration && m.pc == avc::kRegistration) {
-    if ((avc::requested & avc::kAvc) && m.regs[0] == 0x61766331 && m.regs[2] == avc::kFactory) {
-      m.regs[2] = reinterpret_cast<uintptr_t>(&avc::create);
-      if (!(avc::registered.fetch_or(avc::kAvc) & avc::kAvc)) logf("ikernel: registered Android AVC decoder");
-    } else if ((avc::requested & avc::kHevc) && m.regs[0] == 0x68766331 && m.regs[2] == avc::kHevcFactory) {
-      m.regs[2] = reinterpret_cast<uintptr_t>(&avc::create_hevc);
-      if (!(avc::registered.fetch_or(avc::kHevc) & avc::kHevc)) logf("ikernel: registered Android HEVC decoder");
+  // VTRegisterVideoDecoderWithInfo(codec, info, factory) on iPhone, or the first
+  // VTDecompressionSessionCreateWithOptions entry on macOS. Two threads can trap
+  // before either restores the instruction. Update each saved context before
+  // retrying, even if the other thread owns the patching step.
+  bool redirect_mac_create = false;
+  if (g_decoder_registration) {
+    if (avc::active.create_session && m.pc == avc::active.create_session) {
+      redirect_mac_create = true;
+    } else if (!avc::active.create_session && m.pc == avc::active.registration) {
+      if ((avc::requested & avc::kAvc) && m.regs[0] == 0x61766331 && m.regs[2] == avc::active.factory) {
+        m.regs[2] = reinterpret_cast<uintptr_t>(&avc::create);
+        if (!(avc::registered.fetch_or(avc::kAvc) & avc::kAvc)) logf("ikernel: registered Android AVC decoder");
+      } else if ((avc::requested & avc::kHevc) && m.regs[0] == 0x68766331 &&
+                 m.regs[2] == avc::active.hevc_factory) {
+        m.regs[2] = reinterpret_cast<uintptr_t>(&avc::create_hevc);
+        if (!(avc::registered.fetch_or(avc::kHevc) & avc::kHevc)) logf("ikernel: registered Android HEVC decoder");
+      }
     }
   }
-  if (g_probe_busy.test_and_set(std::memory_order_acquire)) return true;
+  if (g_probe_busy.test_and_set(std::memory_order_acquire)) {
+    if (redirect_mac_create) m.pc = reinterpret_cast<uintptr_t>(&avc::mac_create_session);
+    return true;
+  }
   ReleaseProbe release;
   for (int k = i; k < g_nprobes; ++k) {
     Probe& p = g_probes[k];
     if (m.pc == p.addr && p.armed) {
       if (g_decoder_registration) {
-        if (avc::registered == avc::requested) p.hits_left = 1;
+        if (redirect_mac_create) {
+          p.hits_left = 1;
+          logf("ikernel: registering Android video decoder in %s", g_exe_path);
+        } else if (avc::registered == avc::requested) {
+          p.hits_left = 1;
+        }
       } else {
         logf("probe %#llx tid %d: x0 %#llx x1 %#llx x2 %#llx x3 %#llx x8 %#llx x9 %#llx x19 %#llx x20 %#llx lr %#llx",
              (unsigned long long)p.addr, static_cast<int>(gettid()), (unsigned long long)m.regs[0],
@@ -1104,6 +1127,7 @@ bool probe_hit(ucontext_t* uc) {
         memcpy(&p.next_orig, reinterpret_cast<void*>(p.addr + 4), 4);
         p.rearm_armed = poke(p.addr + 4, kRearmBrk);
       }
+      if (redirect_mac_create) m.pc = reinterpret_cast<uintptr_t>(&avc::mac_create_session);
       return true;
     }
     if (m.pc == p.addr + 4 && p.rearm_armed) {
@@ -1427,20 +1451,30 @@ void probes_arm();
 static bool has_decoder_abi() {
   uint64_t fingerprint = 14695981039346656037ull;
   for (uint8_t b : loader::g_cache.uuid) fingerprint = (fingerprint ^ b) * 1099511628211ull;
-  if (fingerprint != avc::kCacheFingerprint) return false;
-  for (uintptr_t pc : {avc::kRegistration, avc::kResolve, avc::kFactory, avc::kHevcFactory}) {
-    if (pc == avc::kFactory && !(avc::requested & avc::kAvc)) continue;
-    if (pc == avc::kHevcFactory && !(avc::requested & avc::kHevc)) continue;
-    memobj::Region r{};
-    constexpr int rx = PROT_READ | PROT_EXEC;
-    if (!memobj::region(pc, &r) || r.lo > pc || r.hi < pc + 8 || (r.prot & rx) != rx) return false;
+  for (const avc::Target& t : avc::kTargets) {
+    if (fingerprint != t.cache_fingerprint) continue;
+    if (t.mac ? (!avc::is_mac_service(g_exe_path) || !(avc::requested & avc::kAvc))
+              : strcmp(g_exe_path, avc::kService) != 0)
+      continue;
+    for (uintptr_t pc : {t.registration, t.resolve, t.factory, t.hevc_factory, t.create_session}) {
+      if (!pc) continue;
+      if (pc == t.factory && !(avc::requested & avc::kAvc)) continue;
+      if (pc == t.hevc_factory && !(avc::requested & avc::kHevc)) continue;
+      memobj::Region r{};
+      constexpr int rx = PROT_READ | PROT_EXEC;
+      if (!memobj::region(pc, &r) || r.lo > pc || r.hi < pc + 8 || (r.prot & rx) != rx) return false;
+    }
+    avc::active = t;
+    return true;
   }
-  return true;
+  return false;
 }
 
 void probes_enable(bool on) {
   if (g_decoder_registration) {
     avc::registered = 0;
+    avc::mac_reg_state = 0;
+    avc::active = {};
     g_decoder_registration = false;
     g_nprobes = 0;
   }
@@ -1449,10 +1483,11 @@ void probes_enable(bool on) {
   // The optional decoder uses the existing process-local probe for registration
   // only. An explicit debugger session takes precedence. Nothing is written to
   // the firmware, and the probe retires before the first frame is decoded.
-  if (avc::requested && !probes_configured() && !strcmp(g_exe_path, avc::kService) && has_decoder_abi()) {
+  if (avc::requested && !probes_configured() && avc::is_service(g_exe_path) && has_decoder_abi()) {
     g_decoder_registration = true;
     g_probes_on = false;
-    probe_add(avc::kRegistration, 32);
+    probe_add(avc::active.create_session ? avc::active.create_session : avc::active.registration,
+              avc::active.create_session ? 1 : 32);
     probes_arm();
   }
 }

@@ -729,6 +729,9 @@ func jobCmd(args []string) error {
 		if err := refreshMacLoginHint(*root); err != nil {
 			return err
 		}
+		if err := refreshMacSetuidModes(*root); err != nil {
+			return err
+		}
 		return refreshMacDefaultWallpaper(*root)
 	}
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware
@@ -765,5 +768,6 @@ func jobCmd(args []string) error {
 	}
 	// The app runs this before every boot.
 	clearSetAside(*root)
-	return nil
+	// Last: a failure here must not hold the other jobs back.
+	return quarantineBrokenPosters(*root)
 }

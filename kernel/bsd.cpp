@@ -392,7 +392,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (avc::requested && (!strcmp(host_path, avc::kDevice) || !strcmp(host_path, avc::kHevcDevice))) {
     unsigned codec = !strcmp(host_path, avc::kDevice) ? avc::kAvc : avc::kHevc;
     if (!(avc::registered.load() & codec)) return Sys::fail(d::EACCES_);
-    if (strcmp(g_exe_path, avc::kService) || (lflags & O_ACCMODE) != O_RDWR)
+    if (!avc::is_service(g_exe_path) || (lflags & O_ACCMODE) != O_RDWR)
       return Sys::fail(d::EACCES_);
     return open_bridge(lflags | O_CLOEXEC, "avc.sock", 0, codec);
   }
@@ -2065,7 +2065,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_geteuid: return Sys::ok(proc::cred().euid);
     case B_getgid: return Sys::ok(proc::cred().rgid);
     case B_getegid: return Sys::ok(proc::cred().egid);
-    case B_issetugid: return Sys::ok(0);
+    case B_issetugid: return Sys::ok(proc::cred().sugid ? 1 : 0);
     case B_thread_selfid: return Sys::ok(static_cast<uint64_t>(gettid()));
     case B_getentropy: return getrandom(gp<void>(a[0]), a[1], 0) < 0 ? Sys::fail(d::EIO_) : Sys::ok();
     case B_getitimer:
