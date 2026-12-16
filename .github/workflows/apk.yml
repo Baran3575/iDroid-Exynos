@@ -360,6 +360,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write   # to start the Issues workflow's look at what the release fixed
     steps:
       - uses: actions/checkout@v7
         with:
@@ -369,6 +370,9 @@ jobs:
           pattern: iDroid-*   # the APK's, not ios's parts
           path: out
           merge-multiple: true
+      # A release this job publishes raises no release event (GitHub starts no workflow for
+      # what github.token does, except a dispatch), so it asks the Issues workflow itself. One
+      # a person published has raised that event already.
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
