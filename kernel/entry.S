@@ -125,6 +125,17 @@ idroid_fast_svc_entry:
     sub  x0, x0, x16
     sub  w15, w15, #1
     cbz  w15, .Lfast_time_add_base
+    sub  w15, w15, #1
+    cbz  w15, .Lfast_time_mode2
+    // Mode 3: fixed-point scaling for non-24/19.2 MHz counters (e.g. 26 MHz Exynos).
+    adrp x15, g_fast_time_shift
+    ldr  w15, [x15, :lo12:g_fast_time_shift]
+    adrp x16, g_fast_time_mul
+    ldr  x16, [x16, :lo12:g_fast_time_mul]
+    lsl  x0, x0, x15
+    umulh x0, x0, x16
+    b    .Lfast_time_add_base
+.Lfast_time_mode2:
     add  x0, x0, x0, lsr #2
 .Lfast_time_add_base:
     movz x15, #0x3600

@@ -161,6 +161,29 @@ int main() {
   waitpid(child, &status, 0);
   check(WIFSIGNALED(status), "the guest cannot write it");
 
+  // Fixed-point fast-time scaling accuracy and monotonicity across common SoC counter rates.
+  bool scale_ok = true;
+  const uint64_t rates[] = {24000000, 19200000, 26000000, 25000000, 38400000, 1000000000, 13000000};
+  const uint64_t samples[] = {0, 1, 17, 1000, 123456789, 26000000ull * 86400, 26000000ull * 86400 * 365 * 3};
+  for (uint64_t r : rates) {
+    auto s = commpage::compute_fast_time_scale(r);
+    if (r == 24000000 && s.mode != 1) scale_ok = false;
+    if (r == 19200000 && s.mode != 2) scale_ok = false;
+    if (r != 24000000 && r != 19200000 && s.mode != 3) scale_ok = false;
+    if (s.mode == 3) {
+      uint64_t prev = 0;
+      for (uint64_t e : samples) {
+        uint64_t got = commpage::scale_fast_time(e, s);
+        uint64_t exact = static_cast<uint64_t>((__uint128_t{e} * commpage::kFrequency) / r);
+        if (got < prev || (got > exact ? got - exact : exact - got) > 1) scale_ok = false;
+        prev = got;
+      }
+    }
+  }
+  check(commpage::compute_fast_time_scale(0).mode == 0 && commpage::compute_fast_time_scale(50000).mode == 0,
+        "unsupported counter rates stay on slow path");
+  check(scale_ok, "fixed-point fast-time scaling matches 128-bit division");
+
   printf(g_fails ? "%d failures\n" : "done\n", g_fails);
   return g_fails != 0;
 }

@@ -21,6 +21,8 @@
 
 extern "C" __attribute__((visibility("hidden"))) uint64_t g_fast_time_boot_cnt = 0;
 extern "C" __attribute__((visibility("hidden"))) uint32_t g_fast_time_mode = 0;
+extern "C" __attribute__((visibility("hidden"))) uint32_t g_fast_time_shift = 0;
+extern "C" __attribute__((visibility("hidden"))) uint64_t g_fast_time_mul = 0;
 
 namespace idroid::commpage {
 namespace {
@@ -37,6 +39,7 @@ uint64_t cntvct() {
 }
 
 const uint64_t host_rate = host_frequency();
+const FastTimeScale host_scale = compute_fast_time_scale(host_rate);
 const uint64_t boot_counter = cntvct();
 
 // _COMM_PAGE_CPU_QUIESCENT_COUNTER: how many times every CPU has been through the kernel.
@@ -104,20 +107,18 @@ uint64_t frequency() { return kFrequency; }
 
 uint64_t absolute_time() {
   const uint64_t elapsed = cntvct() - boot_counter;
-  if (host_rate == kFrequency) return kFrequency + elapsed;
-  if (host_rate == 19200000) return kFrequency + elapsed + (elapsed >> 2);
+  if (host_scale.mode == 1) return kFrequency + elapsed;
+  if (host_scale.mode == 2) return kFrequency + elapsed + (elapsed >> 2);
+  if (host_scale.mode == 3) return kFrequency + scale_fast_time(elapsed, host_scale);
   return kFrequency + elapsed / host_rate * kFrequency +
          elapsed % host_rate * kFrequency / host_rate;
 }
 
 void update_fast_time(bool allow) {
   g_fast_time_boot_cnt = boot_counter;
-  uint32_t mode = 0;
-  if (allow) {
-    if (host_rate == kFrequency) mode = 1;
-    else if (host_rate == 19200000) mode = 2;
-  }
-  __atomic_store_n(&g_fast_time_mode, mode, __ATOMIC_RELEASE);
+  g_fast_time_shift = host_scale.shift;
+  g_fast_time_mul = host_scale.mul;
+  __atomic_store_n(&g_fast_time_mode, allow ? host_scale.mode : 0, __ATOMIC_RELEASE);
 }
 
 void quiescent_tick() {
