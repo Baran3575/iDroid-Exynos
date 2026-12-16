@@ -79,10 +79,6 @@ class FrameHint {
   using MaxThreads = int (*)(void* manager);
   using NotifyWorkloadIncrease = int (*)(void* session, bool cpu, bool gpu, const char* debug_name);
   using PreferredRate = int64_t (*)(void* manager);
-  using WorkDurationCreate = void* (*)();
-  using WorkDurationRelease = void (*)(void* work_duration);
-  using WorkDurationSetInt64 = void (*)(void* work_duration, int64_t value);
-  using ReportActual2 = int (*)(void* session, void* work_duration);
 
  public:
   // What a thread is, for the fallback ranking: the window that draws the frame, a core
@@ -125,14 +121,6 @@ class FrameHint {
     MaxThreads max_threads = nullptr;
     NotifyWorkloadIncrease notify_workload_increase = nullptr;
     PreferredRate preferred_rate = nullptr;  // negative where the power HAL has no sessions
-    // API 35+: split CPU/GPU actual work duration reporting.
-    WorkDurationCreate work_duration_create = nullptr;
-    WorkDurationRelease work_duration_release = nullptr;
-    WorkDurationSetInt64 work_duration_set_start = nullptr;
-    WorkDurationSetInt64 work_duration_set_total = nullptr;
-    WorkDurationSetInt64 work_duration_set_cpu = nullptr;
-    WorkDurationSetInt64 work_duration_set_gpu = nullptr;
-    ReportActual2 report2 = nullptr;
   };
 
   // `say` writes a line of the host's log.
@@ -148,12 +136,8 @@ class FrameHint {
   // A present against a refresh of `period_ns`: `actual_ns` after the compositor's swap for a
   // frame the window drew (`drawn`), or the elapsed time until the present wait timed out. Both
   // durations reach the hint service; only confirmed draws are logged as swap-to-picture times.
-  // When `cpu_ns` and `gpu_ns` are non-negative and API 35 AWorkDuration symbols are available,
-  // report separate total, CPU, and GPU durations via APerformanceHint_reportActualWorkDuration2;
-  // otherwise fall back to scalar APerformanceHint_reportActualWorkDuration.
   // Nothing for a time of none, or one a second or more (a guest that stood still, not a frame).
-  void report(int64_t actual_ns, int64_t period_ns, bool drawn = true,
-              int64_t cpu_ns = -1, int64_t gpu_ns = -1, int64_t work_period_start_ns = 0) {
+  void report(int64_t actual_ns, int64_t period_ns, bool drawn = true) {
     if (actual_ns <= 0 || period_ns <= 0 || actual_ns >= kSecondNs) return;
     std::lock_guard<std::mutex> hold(lock_);
     if (unsupported_ || !load()) return;
@@ -170,8 +154,7 @@ class FrameHint {
         seams_.notify_workload_increase(session_, true, true, "idroid-resume");
     }
     last_report_at_ = now;
-    if (!report_split_locked(reported_ns, cpu_ns, gpu_ns, work_period_start_ns))
-      seams_.report(session_, reported_ns);
+    seams_.report(session_, reported_ns);
     note(now, actual_ns, drawn);
   }
 
@@ -235,21 +218,6 @@ class FrameHint {
     seams_.set_threads = reinterpret_cast<SetThreads>(dlsym(lib, "APerformanceHint_setThreads"));
     seams_.preferred_rate =
         reinterpret_cast<PreferredRate>(dlsym(lib, "APerformanceHint_getPreferredUpdateRateNanos"));
-    // Introduced in API 35.
-    seams_.work_duration_create =
-        reinterpret_cast<WorkDurationCreate>(dlsym(lib, "AWorkDuration_create"));
-    seams_.work_duration_release =
-        reinterpret_cast<WorkDurationRelease>(dlsym(lib, "AWorkDuration_release"));
-    seams_.work_duration_set_start = reinterpret_cast<WorkDurationSetInt64>(
-        dlsym(lib, "AWorkDuration_setWorkPeriodStartTimestampNanos"));
-    seams_.work_duration_set_total = reinterpret_cast<WorkDurationSetInt64>(
-        dlsym(lib, "AWorkDuration_setActualTotalDurationNanos"));
-    seams_.work_duration_set_cpu = reinterpret_cast<WorkDurationSetInt64>(
-        dlsym(lib, "AWorkDuration_setActualCpuDurationNanos"));
-    seams_.work_duration_set_gpu = reinterpret_cast<WorkDurationSetInt64>(
-        dlsym(lib, "AWorkDuration_setActualGpuDurationNanos"));
-    seams_.report2 =
-        reinterpret_cast<ReportActual2>(dlsym(lib, "APerformanceHint_reportActualWorkDuration2"));
     // Introduced in API 36.
     seams_.max_threads =
         reinterpret_cast<MaxThreads>(dlsym(lib, "APerformanceHint_getMaxGraphicsPipelineThreadsCount"));
@@ -284,28 +252,6 @@ class FrameHint {
     closedir(dir);
     std::sort(tids.begin(), tids.end());
     return tids;
-  }
-
-  bool report_split_locked(int64_t total_ns, int64_t cpu_ns, int64_t gpu_ns,
-                           int64_t work_period_start_ns) const {
-    if (cpu_ns < 0 || gpu_ns < 0) return false;
-    if (!seams_.report2 || !seams_.work_duration_create || !seams_.work_duration_release ||
-        !seams_.work_duration_set_total || !seams_.work_duration_set_cpu ||
-        !seams_.work_duration_set_gpu)
-      return false;
-    void* wd = seams_.work_duration_create();
-    if (!wd) return false;
-    int64_t reported_cpu = std::max<int64_t>(0, std::min(cpu_ns, total_ns));
-    int64_t reported_gpu = std::max<int64_t>(0, std::min(gpu_ns, total_ns));
-    if (reported_cpu == 0 && reported_gpu == 0) reported_cpu = total_ns;
-    if (seams_.work_duration_set_start && work_period_start_ns > 0)
-      seams_.work_duration_set_start(wd, work_period_start_ns);
-    seams_.work_duration_set_total(wd, total_ns);
-    seams_.work_duration_set_cpu(wd, reported_cpu);
-    seams_.work_duration_set_gpu(wd, reported_gpu);
-    const int rc = seams_.report2(session_, wd);
-    seams_.work_duration_release(wd);
-    return rc == 0;
   }
 
   // Eligible threads for an ADPF session: excludes ThreadKind::kLibrary background workers

@@ -36,15 +36,6 @@ struct Fake {
   bool drop_refused_tid_on_next_scan = false;         // remove refuse_tid after first refusal
   int creates = 0, sets = 0, closes = 0, scans = 0;
   std::vector<int64_t> targets, reports;
-  struct WorkDurationSample {
-    int64_t start = 0;
-    int64_t total = 0;
-    int64_t cpu = 0;
-    int64_t gpu = 0;
-  };
-  std::vector<WorkDurationSample> split_reports;
-  int wd_creates = 0, wd_releases = 0;
-  bool fail_report2 = false;
   struct WorkloadIncrease {
     bool cpu;
     bool gpu;
@@ -115,23 +106,6 @@ int seam_notify_workload_increase(void*, bool cpu, bool gpu, const char* name) {
   return 0;
 }
 int64_t seam_preferred_rate(void*) { return g->rate; }
-void* seam_wd_create() {
-  ++g->wd_creates;
-  return new Fake::WorkDurationSample();
-}
-void seam_wd_release(void* wd) {
-  ++g->wd_releases;
-  delete static_cast<Fake::WorkDurationSample*>(wd);
-}
-void seam_wd_set_start(void* wd, int64_t v) { static_cast<Fake::WorkDurationSample*>(wd)->start = v; }
-void seam_wd_set_total(void* wd, int64_t v) { static_cast<Fake::WorkDurationSample*>(wd)->total = v; }
-void seam_wd_set_cpu(void* wd, int64_t v) { static_cast<Fake::WorkDurationSample*>(wd)->cpu = v; }
-void seam_wd_set_gpu(void* wd, int64_t v) { static_cast<Fake::WorkDurationSample*>(wd)->gpu = v; }
-int seam_report2(void*, void* wd) {
-  if (g->fail_report2) return -1;
-  g->split_reports.push_back(*static_cast<Fake::WorkDurationSample*>(wd));
-  return 0;
-}
 
 void seam_say(const char* fmt, ...) {
   char line[512];
@@ -156,18 +130,6 @@ FrameHint::Seams test_seams() {
   seams.max_threads = seam_max_threads;
   seams.notify_workload_increase = seam_notify_workload_increase;
   seams.preferred_rate = seam_preferred_rate;
-  return seams;
-}
-
-FrameHint::Seams test_seams_api35() {
-  FrameHint::Seams seams = test_seams();
-  seams.work_duration_create = seam_wd_create;
-  seams.work_duration_release = seam_wd_release;
-  seams.work_duration_set_start = seam_wd_set_start;
-  seams.work_duration_set_total = seam_wd_set_total;
-  seams.work_duration_set_cpu = seam_wd_set_cpu;
-  seams.work_duration_set_gpu = seam_wd_set_gpu;
-  seams.report2 = seam_report2;
   return seams;
 }
 
@@ -579,43 +541,6 @@ void test_live_tid_retry_on_transient_exit() {
   }
 }
 
-void test_split_work_duration_api35_and_fallback() {
-  // API 35+ path: separate total, CPU, and GPU durations via AWorkDuration + reportActualWorkDuration2.
-  {
-    Fake fake;
-    g = &fake;
-    fake.threads = {101, 102};
-    fake.now = 1000000000;
-    FrameHint hint(seam_say, test_seams_api35(), &fake);
-    hint.report(9000000, 16666666, true, 2000000, 7000000, 991000000);
-    check(fake.split_reports.size() == 1 && fake.reports.empty(),
-          "API 35+ reports via APerformanceHint_reportActualWorkDuration2");
-    check(fake.split_reports[0].total == 9000000 && fake.split_reports[0].cpu == 2000000 &&
-              fake.split_reports[0].gpu == 7000000 && fake.split_reports[0].start == 991000000,
-          "AWorkDuration carries separate total, CPU, GPU durations and start timestamp");
-    check(fake.wd_creates == 1 && fake.wd_releases == 1,
-          "AWorkDuration instance is created and released cleanly");
-
-    // If reportActualWorkDuration2 fails, fall back cleanly to scalar report.
-    fake.fail_report2 = true;
-    fake.now += 16666666;
-    hint.report(8000000, 16666666, true, 1500000, 6500000, 1008000000);
-    check(fake.reports == std::vector<int64_t>({8000000}) && fake.wd_releases == 2,
-          "failed reportActualWorkDuration2 falls back to scalar report and releases AWorkDuration");
-  }
-  // API 33/34 fallback: no AWorkDuration symbols -> uses APerformanceHint_reportActualWorkDuration.
-  {
-    Fake fake;
-    g = &fake;
-    fake.threads = {101, 102};
-    fake.now = 1000000000;
-    FrameHint hint(seam_say, test_seams(), &fake);
-    hint.report(9000000, 16666666, true, 2000000, 7000000, 991000000);
-    check(fake.reports == std::vector<int64_t>({9000000}) && fake.split_reports.empty(),
-          "API 33/34 falls back to scalar APerformanceHint_reportActualWorkDuration");
-  }
-}
-
 }  // namespace
 
 int main() {
@@ -636,7 +561,6 @@ int main() {
   test_decoder_name();
   test_library_threads_excluded_at_all_counts();
   test_live_tid_retry_on_transient_exit();
-  test_split_work_duration_api35_and_fallback();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;
