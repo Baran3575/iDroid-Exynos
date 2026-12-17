@@ -18,7 +18,7 @@ Signed-off-by: google-labs-stitch[bot] <315546542+google-labs-stitch[bot]@users.
  3 files changed, 151 insertions(+), 17 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 0249c6c56b593d03d8cc0bb2c98219a9d466348a..6f305c389228c27ba90fc607452a0c150516e034 100644
+index 5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30..4b3b2066e194572a53983daeccc5e51c429e74da 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -281,6 +281,11 @@ pub(crate) struct Core {
@@ -33,7 +33,7 @@ index 0249c6c56b593d03d8cc0bb2c98219a9d466348a..6f305c389228c27ba90fc607452a0c15
      /// Whether a command buffer binds sets 1 and 2 again before a draw or a dispatch recorded
      /// after one of their elements was written (`Arrays::writes`): on Qualcomm's driver
      /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`), whose commands read an update-after-bind set as it
-@@ -775,6 +780,19 @@ pub struct DeviceOptions {
+@@ -781,6 +786,19 @@ pub struct DeviceOptions {
      pub(crate) queue_families: Option<fn(&mut [vk::QueueFamilyProperties])>,
  }
  
@@ -53,7 +53,7 @@ index 0249c6c56b593d03d8cc0bb2c98219a9d466348a..6f305c389228c27ba90fc607452a0c15
  /// Takes a lock. A panic while another thread held it leaves what it guards usable (a queue, the
  /// pool's lists, the claims), so the lock is taken whatever that thread left behind.
  pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-@@ -1189,17 +1207,22 @@ impl Device {
+@@ -1195,17 +1213,22 @@ impl Device {
          };
          let qualcomm = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
          let adreno_two_subpasses = qualcomm;
@@ -78,7 +78,7 @@ index 0249c6c56b593d03d8cc0bb2c98219a9d466348a..6f305c389228c27ba90fc607452a0c15
              );
          }
          // On aarch64 Android with a Mali driver, ARM's proprietary one or Mesa's PanVK, data
-@@ -1257,6 +1280,7 @@ impl Device {
+@@ -1263,6 +1286,7 @@ impl Device {
              device_local,
              unified_memory,
              adreno_two_subpasses,
@@ -87,10 +87,10 @@ index 0249c6c56b593d03d8cc0bb2c98219a9d466348a..6f305c389228c27ba90fc607452a0c15
              counters,
              ticks,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 0d5ebe8d74c521476b9eede6a50628fc558f6461..15e1746e18c2a7c032cc52b602f9d88cd3cecb91 100644
+index b3d5f9295d25cd761870415a011a3fcaf2417432..a034ce849bc2c567e2c98f3704011d6cfeae2528 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -3327,21 +3327,18 @@ impl RenderCommandEncoder {
+@@ -3328,21 +3328,18 @@ impl RenderCommandEncoder {
          Ok(())
      }
  
@@ -121,9 +121,9 @@ index 0d5ebe8d74c521476b9eede6a50628fc558f6461..15e1746e18c2a7c032cc52b602f9d88c
 +    /// every attachment over the whole render area (`Metrics::fetch_restarts_skipped` counts the
 +    /// restarts so left out).
      fn order_fetch_split(&mut self, tail: bool) -> Result<(), Error> {
-         // The first split must order the load even before the first draw has begun rendering.
-         self.rendering()?;
-@@ -3354,7 +3351,7 @@ impl RenderCommandEncoder {
+         // The first split immediately calls `ordered()`, which interrupts rendering; open inline
+         // rather than allocating a deferred secondary only to flush it.
+@@ -3360,7 +3357,7 @@ impl RenderCommandEncoder {
              // and restarting an empty render pass.
              return Ok(());
          }

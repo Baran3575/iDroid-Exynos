@@ -139,6 +139,16 @@ public class GpuDriverTest {
             if (Gpu.effectivePeak(0f, 2, false) != 0f) throw new AssertionError("One UI High");
             if (Gpu.effectivePeak(0f, 1, true) != 60f) throw new AssertionError("saver caps Adaptive");
             if (!Gpu.hostFlags(home).isEmpty()) throw new AssertionError("missing gpu-host.args");
+            if (!Gpu.needsIdentityPanel(Device.PAD, null))
+                throw new AssertionError("iPad must wait for identity before GPU mode");
+            if (!Gpu.needsIdentityPanel(Device.PHONE, null))
+                throw new AssertionError("phone without display must wait for identity");
+            if (Gpu.needsIdentityPanel(Device.PHONE, new PhoneDisplay(390, 3)))
+                throw new AssertionError("phone with PhoneDisplay should overlap GPU startup");
+            if (Gpu.needsIdentityPanel(Device.WATCH, null))
+                throw new AssertionError("watch does not read identity panel");
+            if (Gpu.needsIdentityPanel(Device.MAC, null))
+                throw new AssertionError("mac does not read identity panel");
             File argsFile = new File(home, "gpu-host.args");
             try {
                 Files.write(argsFile.toPath(), Arrays.asList(""));

@@ -1299,7 +1299,7 @@ index 0000000000000000000000000000000000000000..41d4fbdff237aece58f4a1bfd33eedb9
 +    resolved
 +}
 diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
-index a1918655d7c01a7b76611aafce7d6e4621eebe7e..f53098f06c06b34cbf51ce4a0c5ab77ace0958e0 100644
+index 6387ecb51d030486e121eab9125f45b3ce6fc4b0..ed30c65f33dade22e4a2d9ab4f3880916c28018b 100644
 --- a/crates/metal2vulkan-runtime/src/lib.rs
 +++ b/crates/metal2vulkan-runtime/src/lib.rs
 @@ -37,6 +37,7 @@ mod extension;
@@ -1311,10 +1311,10 @@ index a1918655d7c01a7b76611aafce7d6e4621eebe7e..f53098f06c06b34cbf51ce4a0c5ab77a
  pub mod floor;
  mod function_table;
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 757c1c1b3ffdcd6d78f4d8cb31b888f79293d186..1480b4cc2cb00de47cd92b462322234ac1695ccd 100644
+index 3545a110f7c7cb40dc5baef8dd350598597c4ea4..03e959c2b78b9f52ed6c3e1186bb3e3c6107da8c 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -487,6 +487,9 @@ pub(crate) struct Draws {
+@@ -494,6 +494,9 @@ pub(crate) struct Draws {
      /// (`RuntimeFact::StencilBitDraws`): each draw takes the draws of
      /// [`BitDraws`](crate::depth_stencil::BitDraws), each pushing its bit there.
      pub(crate) stencil_bit: Option<u32>,
@@ -1324,10 +1324,10 @@ index 757c1c1b3ffdcd6d78f4d8cb31b888f79293d186..1480b4cc2cb00de47cd92b462322234a
  }
  
  /// The state Vulkan 1.3 lets a draw set, which every render `VkPipeline` takes as dynamic.
-@@ -1960,6 +1963,20 @@ fn draws(
-     planes_fetched.dedup();
-     let offsets = (blocks == [None; TABLES])
-         .then(|| Box::new(OffsetLayout::new(&fields, &bindings, &buffers)));
+@@ -1970,6 +1973,20 @@ fn draws(
+     let vertex_writes = translated.writes_unbound_resources
+         || (buffers.iter().chain(&textures))
+             .any(|&(table, _, access)| table != FRAGMENT && access.writes());
 +    let patches = pipeline.graphics.tessellation.is_some();
 +    let selects_viewport = pipeline.graphics.writes_viewport_index;
 +    let position_source = (!mesh && !patches && !selects_viewport)
@@ -1345,7 +1345,7 @@ index 757c1c1b3ffdcd6d78f4d8cb31b888f79293d186..1480b4cc2cb00de47cd92b462322234a
      let draws = Draws {
          buffers,
          textures,
-@@ -1992,18 +2009,19 @@ fn draws(
+@@ -2004,18 +2021,19 @@ fn draws(
          blocks,
          first_instance_zero: divided && !nonzero_first_instance,
          divided,
@@ -1368,10 +1368,10 @@ index 757c1c1b3ffdcd6d78f4d8cb31b888f79293d186..1480b4cc2cb00de47cd92b462322234a
      Ok((draws, (numbered, constexprs)))
  }
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 15e1746e18c2a7c032cc52b602f9d88cd3cecb91..cf4a683d97b7ebaaef103bcc222a775c6bae802c 100644
+index a034ce849bc2c567e2c98f3704011d6cfeae2528..6c73fe0e70c35538b862077e6d51e1fd2dcbb69c 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -635,8 +635,9 @@ enum Bound {
+@@ -638,8 +638,9 @@ enum Bound {
          offset: u64,
          stride: u64,
      },
@@ -1383,7 +1383,7 @@ index 15e1746e18c2a7c032cc52b602f9d88cd3cecb91..cf4a683d97b7ebaaef103bcc222a775c
  }
  
  /// One function's argument tables: their objects borrowed from what the command buffer keeps
-@@ -688,11 +689,33 @@ impl Tables {
+@@ -691,11 +692,33 @@ impl Tables {
      /// The stride buffer slot `slot`'s binding carries, 0 where nothing is bound.
      fn stride(&self, slot: u32) -> u64 {
          match self.buffers.get(slot as usize) {
@@ -1418,7 +1418,7 @@ index 15e1746e18c2a7c032cc52b602f9d88cd3cecb91..cf4a683d97b7ebaaef103bcc222a775c
      /// The texture bound at `slot`, where one is.
      fn texture(&self, slot: u32) -> Option<&Arc<TextureInner>> {
          self.textures.get(slot as usize)?.as_deref()
-@@ -718,7 +741,7 @@ impl Tables {
+@@ -721,7 +744,7 @@ impl Tables {
              Some(Bound::Buffer { buffer, offset, .. }) => {
                  crate::encoder::bounds(buffer.length(), *offset)
              }
@@ -1427,7 +1427,7 @@ index 15e1746e18c2a7c032cc52b602f9d88cd3cecb91..cf4a683d97b7ebaaef103bcc222a775c
              Some(Bound::Empty) | None => [0; 8],
          }
      }
-@@ -2194,7 +2217,13 @@ impl RenderCommandEncoder {
+@@ -2213,7 +2236,13 @@ impl RenderCommandEncoder {
          let slot = slot(index)?;
          let length = crate::encoder::bytes_length(bytes)?;
          let placed = self.building().write_ring_placed(bytes)?;
@@ -1442,7 +1442,7 @@ index 15e1746e18c2a7c032cc52b602f9d88cd3cecb91..cf4a683d97b7ebaaef103bcc222a775c
          self.changed();
          Ok(())
      }
-@@ -3327,6 +3356,94 @@ impl RenderCommandEncoder {
+@@ -3328,6 +3357,94 @@ impl RenderCommandEncoder {
          Ok(())
      }
  
@@ -1537,7 +1537,7 @@ index 15e1746e18c2a7c032cc52b602f9d88cd3cecb91..cf4a683d97b7ebaaef103bcc222a775c
      /// Order a split framebuffer-fetch draw after earlier draws of this rendering instance.
      /// `ordered` clears `drew`, so first mark pending writes stale in case a fetched attachment
      /// uses a shadow.
-@@ -4514,28 +4631,36 @@ impl RenderCommandEncoder {
+@@ -4576,28 +4693,36 @@ impl RenderCommandEncoder {
          }
          .filter(|&vertices| vertices > 3 && vertices.is_multiple_of(3))
          .map(|vertices| vertices / 3);
@@ -1582,7 +1582,7 @@ index 15e1746e18c2a7c032cc52b602f9d88cd3cecb91..cf4a683d97b7ebaaef103bcc222a775c
                                      ..indices
                                  },
                                  base_vertex,
-@@ -4543,7 +4668,53 @@ impl RenderCommandEncoder {
+@@ -4605,7 +4730,53 @@ impl RenderCommandEncoder {
                          }
                          whole => whole,
                      };
@@ -2009,10 +2009,10 @@ index eb9086714ed40919272659f4a40bb8910668e2c3..35c545ee53cf4ff788e6c8f5d1b7423b
 +    );
 +}
 diff --git a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
-index 4a3d75d3d7cb4901663e729d8e449ead4d3a5d42..3f0b1c7147ef91f850c91666960ae0b696f89871 100644
+index 10f2ea51121ee2ed44d194b6eb9e1bfaa60e2aa6..53722dd64d44d59a9e8c77926db003ec87007b16 100644
 --- a/crates/metal2vulkan-runtime/src/tests/indirect.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/indirect.rs
-@@ -131,6 +131,7 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
+@@ -133,6 +133,7 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
          reads_primitive_id: false,
          reads_draw_bases: false,
          stencil_bit: None,
