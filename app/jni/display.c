@@ -625,19 +625,48 @@ static void set_cursor_state(ASurfaceTransaction* t) {
   ASurfaceTransaction_setBufferAlpha(t, g_cursor_control, g_alpha);
 }
 
+// Detached SurfaceFlinger transaction awaiting ordered apply outside g_lock.
+struct PendingTransaction {
+  ASurfaceTransaction* tx;
+  uint64_t ticket;
+};
+
+static pthread_mutex_t g_apply_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_apply_cond = PTHREAD_COND_INITIALIZER;
+static uint64_t g_tx_next = 0;     // guarded by g_lock
+static uint64_t g_tx_applied = 0;  // guarded by g_apply_lock
+
+static struct PendingTransaction tx_take(ASurfaceTransaction* tx) {  // g_lock held
+  if (!tx) return (struct PendingTransaction){NULL, 0};
+  return (struct PendingTransaction){tx, ++g_tx_next};
+}
+
+// Applies transactions in exact ticket order without holding g_lock.
+static void tx_apply(struct PendingTransaction pending) {
+  if (!pending.tx) return;
+  pthread_mutex_lock(&g_apply_lock);
+  while (g_tx_applied + 1 != pending.ticket) {
+    pthread_cond_wait(&g_apply_cond, &g_apply_lock);
+  }
+  ASurfaceTransaction_apply(pending.tx);
+  g_tx_applied = pending.ticket;
+  pthread_cond_broadcast(&g_apply_cond);
+  pthread_mutex_unlock(&g_apply_lock);
+  ASurfaceTransaction_delete(pending.tx);
+}
+
 // Called on a new layer or a new image (g_lock held). Until there is a cursor
 // image, leave the cursor out of the panel's per-frame transactions entirely.
-static void attach_cursor_image(void) {
-  if (!g_layer || !g_parent || !g_cursor_buffer) return;
+static struct PendingTransaction attach_cursor_image(void) {
+  if (!g_layer || !g_parent || !g_cursor_buffer) return (struct PendingTransaction){NULL, 0};
   if (!g_cursor_control) g_cursor_control = ASurfaceControl_create(g_parent, "iDroid cursor");
-  if (!g_cursor_control) return;
+  if (!g_cursor_control) return (struct PendingTransaction){NULL, 0};
   ASurfaceTransaction* t = ASurfaceTransaction_create();
   ASurfaceTransaction_setBuffer(t, g_cursor_control, g_cursor_buffer, -1);
   ASurfaceTransaction_setBufferTransparency(t, g_cursor_control,
                                             ASURFACE_TRANSACTION_TRANSPARENCY_TRANSLUCENT);
   set_cursor_state(t);
-  ASurfaceTransaction_apply(t);
-  ASurfaceTransaction_delete(t);
+  return tx_take(t);
 }
 
 // Shows or hides the layer, and how much (g_lock held, g_layer there).
@@ -650,9 +679,9 @@ static void set_shown(ASurfaceTransaction* t) {
 }
 
 // Places the layer and shows or hides it (g_lock held). With a buffer, a frame of it.
-static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int fence, uint32_t seq,
-                  uint32_t flags) {
-  if (!g_layer) return;
+static struct PendingTransaction apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int fence,
+                                       uint32_t seq, uint32_t flags) {
+  if (!g_layer) return (struct PendingTransaction){NULL, 0};
   ASurfaceTransaction* t = ASurfaceTransaction_create();
   if (buffer) {
     pthread_mutex_lock(&g_pace);
@@ -702,8 +731,7 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
   set_shown(t);
   ASurfaceTransaction_setZOrder(t, g_layer->control, 1);
   set_rate(t);
-  ASurfaceTransaction_apply(t);
-  ASurfaceTransaction_delete(t);
+  return tx_take(t);
 }
 
 static void forget_buffers(void) {
@@ -794,27 +822,32 @@ static void serve(int fd) {
         pthread_mutex_lock(&g_lock);
         g_hidden = 1;
         g_layer_shown = 0;
-        apply(NULL, 0, 0, -1, 0, 0);
+        struct PendingTransaction tx = apply(NULL, 0, 0, -1, 0, 0);
         pthread_mutex_unlock(&g_lock);
+        tx_apply(tx);
         continue;
       }
       int skip = superseded(fd);
-      int64_t t0 = mono_ns();
       pthread_mutex_lock(&g_lock);
+      int64_t t0 = mono_ns();
       struct Buffer* b = NULL;
       for (int i = 0; i < kBuffers; ++i)
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
       int resized = 0;
       const int had_frame = b && g_layer;
       if (had_frame) ++g_frames;
+      const int64_t hint_target_ns = g_hint_target_ns;
+      const uint32_t generation = g_generation;
+      struct PendingTransaction tx = {NULL, 0};
       if (had_frame && !skip) {
-        apply(b->buffer, b->width, b->height, fence, p.c, p.d);
+        tx = apply(b->buffer, b->width, b->height, fence, p.c, p.d);
         resized = g_size_changed;
         g_size_changed = 0;
-        pthread_mutex_unlock(&g_lock);
+      }
+      pthread_mutex_unlock(&g_lock);
+      if (had_frame && !skip) {
+        tx_apply(tx);
       } else {
-        uint32_t generation = g_generation;
-        pthread_mutex_unlock(&g_lock);
         release_frame(generation, p.c, fence, (p.d & kDisplayReleaseFences) != 0);
       }
       // ADPF, every call of it made here on the listener: it created the session, it retargets
@@ -822,12 +855,9 @@ static void serve(int fd) {
       // release handed off). Android 13's updateTargetWorkDuration clears the same sample
       // vectors that reportActualWorkDuration appends to (native/android/performance_hint.cpp),
       // so a setter calling in from the panel's thread would race this one.
-      int64_t want;
-      pthread_mutex_lock(&g_lock);
-      want = display_clamp_period_ns(
-          g_hint_target_ns,
+      int64_t want = display_clamp_period_ns(
+          hint_target_ns,
           display_refresh_period_ns(atomic_load_explicit(&g_display_rate, memory_order_relaxed)));
-      pthread_mutex_unlock(&g_lock);
       // Record active frame flow and retry any EAGAIN-deferred kDisplayRefresh once the socket drains.
       pthread_mutex_lock(&g_client_lock);
       if (had_frame) {
@@ -860,13 +890,13 @@ static void serve(int fd) {
   shutdown(fd, SHUT_RDWR);
   pthread_mutex_unlock(&g_client_lock);
   pace(0, 0, 0);
+  struct PendingTransaction t_clear = {NULL, 0};
   if (g_layer && g_on_screen) {
     SetBufferWithRelease set = buffer_release_api();
     if (set) {
       ASurfaceTransaction* t = ASurfaceTransaction_create();
       set(t, g_layer->control, NULL, -1, NULL, on_buffer_release);
-      ASurfaceTransaction_apply(t);
-      ASurfaceTransaction_delete(t);
+      t_clear = tx_take(t);
     }
   }
   g_on_screen = 0;
@@ -877,8 +907,10 @@ static void serve(int fd) {
   // news either way.
   g_size_changed = 1;
   forget_buffers();
-  apply(NULL, 0, 0, -1, 0, 0);  // the layer hides: what is under it shows
+  struct PendingTransaction t_hide = apply(NULL, 0, 0, -1, 0, 0);  // the layer hides: what is under it shows
   pthread_mutex_unlock(&g_lock);
+  tx_apply(t_clear);
+  tx_apply(t_hide);
   close(fd);
   LOGI("display link: the host is gone");
 }
@@ -1002,6 +1034,14 @@ JNIEXPORT void JNICALL Java_dev_idroid_exynos_DisplayLink_setSurface(JNIEnv* env
       else if (new_window) { ANativeWindow_release(new_window); new_window = NULL; }
     }
   }
+  struct PendingTransaction t_reparent = {NULL, 0};
+  struct PendingTransaction t_teardown = {NULL, 0};
+  struct PendingTransaction t_cursor = {NULL, 0};
+  struct PendingTransaction t_host = {NULL, 0};
+  struct Layer* old_layer = NULL;
+  ASurfaceControl* old_cursor = NULL;
+  ASurfaceControl* old_parent = NULL;
+  ANativeWindow* old_window = NULL;
   if (g_layer && new_parent) {
     // Move the live buffer-bearing layer onto the new output parent atomically so an
     // active or idle frame keeps its buffer ownership and fences across display switches.
@@ -1016,10 +1056,9 @@ JNIEXPORT void JNICALL Java_dev_idroid_exynos_DisplayLink_setSurface(JNIEnv* env
     g_rate_set = 0;  // a new display surface may target a different refresh rate
     set_shown(t);
     set_rate(t);
-    ASurfaceTransaction_apply(t);
-    ASurfaceTransaction_delete(t);
-    if (g_parent) ASurfaceControl_release(g_parent);
-    if (g_window) ANativeWindow_release(g_window);
+    t_reparent = tx_take(t);
+    old_parent = g_parent;
+    old_window = g_window;
     g_parent = new_parent;
     g_window = new_window;
     g_parent_owned = new_owned;
@@ -1031,7 +1070,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_exynos_DisplayLink_setSurface(JNIEnv* env
       if (g_cursor_control) {
         ASurfaceTransaction_setVisibility(t, g_cursor_control, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
         ASurfaceTransaction_reparent(t, g_cursor_control, NULL);
-        ASurfaceControl_release(g_cursor_control);
+        old_cursor = g_cursor_control;
         g_cursor_control = NULL;
       }
       ASurfaceTransaction_reparent(t, g_layer->control, NULL);
@@ -1043,24 +1082,18 @@ JNIEXPORT void JNICALL Java_dev_idroid_exynos_DisplayLink_setSurface(JNIEnv* env
         ++g_layer->holds;
         ASurfaceTransaction_setOnComplete(t, shown, on_complete);
       }
-      ASurfaceTransaction_apply(t);
-      ASurfaceTransaction_delete(t);
-      layer_drop(g_layer);
+      t_teardown = tx_take(t);
+      old_layer = g_layer;
       g_layer = NULL;
     } else if (g_parent && g_parent_owned) {
       ASurfaceTransaction* t = ASurfaceTransaction_create();
       ASurfaceTransaction_reparent(t, g_parent, NULL);
-      ASurfaceTransaction_apply(t);
-      ASurfaceTransaction_delete(t);
+      t_teardown = tx_take(t);
     }
-    if (g_parent) {
-      ASurfaceControl_release(g_parent);
-      g_parent = NULL;
-    }
-    if (g_window) {
-      ANativeWindow_release(g_window);
-      g_window = NULL;
-    }
+    old_parent = g_parent;
+    g_parent = NULL;
+    old_window = g_window;
+    g_window = NULL;
     g_parent_owned = 0;
     g_on_screen = 0;
     g_layer_shown = 0;
@@ -1074,13 +1107,12 @@ JNIEXPORT void JNICALL Java_dev_idroid_exynos_DisplayLink_setSurface(JNIEnv* env
         g_parent = new_parent;
         g_window = new_window;
         g_parent_owned = new_owned;
-        attach_cursor_image();
+        t_cursor = attach_cursor_image();
         if (new_owned) {
           ASurfaceTransaction* t = ASurfaceTransaction_create();
           ASurfaceTransaction_setVisibility(t, g_parent, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
           ASurfaceTransaction_setZOrder(t, g_parent, 1);
-          ASurfaceTransaction_apply(t);
-          ASurfaceTransaction_delete(t);
+          t_host = tx_take(t);
         }
       } else {
         ASurfaceControl_release(new_parent);
@@ -1105,6 +1137,18 @@ JNIEXPORT void JNICALL Java_dev_idroid_exynos_DisplayLink_setSurface(JNIEnv* env
     pthread_attr_destroy(&attr);
   }
   pthread_mutex_unlock(&g_lock);
+  tx_apply(t_reparent);
+  tx_apply(t_teardown);
+  if (old_layer) {
+    pthread_mutex_lock(&g_lock);
+    layer_drop(old_layer);
+    pthread_mutex_unlock(&g_lock);
+  }
+  if (old_cursor) ASurfaceControl_release(old_cursor);
+  if (old_parent) ASurfaceControl_release(old_parent);
+  if (old_window) ANativeWindow_release(old_window);
+  tx_apply(t_cursor);
+  tx_apply(t_host);
 }
 
 JNIEXPORT void JNICALL Java_dev_idroid_exynos_DisplayLink_setPacing(JNIEnv* env, jclass cls, jlong period_ns,
@@ -1123,13 +1167,14 @@ JNIEXPORT void JNICALL Java_dev_idroid_exynos_DisplayLink_setFrameRate(JNIEnv* e
   // Only recorded here: the listener applies a changed target before the next frame it
   // reports (g_hint_applied_ns), so the session's calls stay on that one thread.
   if (hz > 10.0f) g_hint_target_ns = (int64_t)(1000000000.0 / hz);
+  struct PendingTransaction tx = {NULL, 0};
   if (g_layer && g_rate != g_rate_set) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     set_rate(t);
-    ASurfaceTransaction_apply(t);
-    ASurfaceTransaction_delete(t);
+    tx = tx_take(t);
   }
   pthread_mutex_unlock(&g_lock);
+  tx_apply(tx);
 }
 
 // The panel's rectangle on the surface, in its pixels, and whether the panel is on.
@@ -1150,6 +1195,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_exynos_DisplayLink_setPanel(JNIEnv* env, 
   g_transform = transform;
   g_shown = shown;
   if (!shown) pace(0, 0, 0);
+  struct PendingTransaction tx = {NULL, 0};
   if (g_layer) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     if (g_on_screen && g_width > 0 && g_height > 0) {
@@ -1158,10 +1204,10 @@ JNIEXPORT void JNICALL Java_dev_idroid_exynos_DisplayLink_setPanel(JNIEnv* env, 
       ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, g_transform);
     }
     set_shown(t);
-    ASurfaceTransaction_apply(t);
-    ASurfaceTransaction_delete(t);
+    tx = tx_take(t);
   }
   pthread_mutex_unlock(&g_lock);
+  tx_apply(tx);
 }
 
 // How much the layer shows, from 0 (hidden) to 1: the panel fades in over the boot animation.
@@ -1171,16 +1217,17 @@ JNIEXPORT void JNICALL Java_dev_idroid_exynos_DisplayLink_setAlpha(JNIEnv* env, 
   if (alpha < 0) alpha = 0;
   if (alpha > 1) alpha = 1;
   pthread_mutex_lock(&g_lock);
+  struct PendingTransaction tx = {NULL, 0};
   if (alpha != g_alpha) {
     g_alpha = alpha;
     if (g_layer) {
       ASurfaceTransaction* t = ASurfaceTransaction_create();
       set_shown(t);
-      ASurfaceTransaction_apply(t);
-      ASurfaceTransaction_delete(t);
+      tx = tx_take(t);
     }
   }
   pthread_mutex_unlock(&g_lock);
+  tx_apply(tx);
 }
 
 // How many frames the host has sent: the panel tells from them when iOS's screen moves.
@@ -1261,12 +1308,14 @@ JNIEXPORT void JNICALL Java_dev_idroid_exynos_DisplayLink_setCursorImage(
   if (!copied) return;
 
   pthread_mutex_lock(&g_lock);
-  if (g_cursor_buffer) AHardwareBuffer_release(g_cursor_buffer);
+  AHardwareBuffer* old_buf = g_cursor_buffer;
   g_cursor_buffer = buf;
   g_cursor_img_w = (uint32_t)width;
   g_cursor_img_h = (uint32_t)height;
-  attach_cursor_image();
+  struct PendingTransaction tx = attach_cursor_image();
   pthread_mutex_unlock(&g_lock);
+  tx_apply(tx);
+  if (old_buf) AHardwareBuffer_release(old_buf);
 }
 
 JNIEXPORT void JNICALL Java_dev_idroid_exynos_DisplayLink_setCursorPos(
@@ -1282,13 +1331,14 @@ JNIEXPORT void JNICALL Java_dev_idroid_exynos_DisplayLink_setCursorPos(
   g_cursor_panel_w = panel_w > 0 ? (uint32_t)panel_w : 0;
   g_cursor_panel_h = panel_h > 0 ? (uint32_t)panel_h : 0;
   g_cursor_visible = visible ? 1 : 0;
+  struct PendingTransaction tx = {NULL, 0};
   if (g_cursor_control) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     set_cursor_state(t);
-    ASurfaceTransaction_apply(t);
-    ASurfaceTransaction_delete(t);
+    tx = tx_take(t);
   }
   pthread_mutex_unlock(&g_lock);
+  tx_apply(tx);
 }
 
 // Whether a system listens at the panel link's socket (Kernel.panelAnswers): it takes the
