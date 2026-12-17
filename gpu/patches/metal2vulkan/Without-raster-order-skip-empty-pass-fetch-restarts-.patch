@@ -11,15 +11,15 @@ Skip restarting an empty rendering instance in order_fetch_split() when
 Upstream-Status: Pending
 Signed-off-by: Baran Yilmaz <gereksiz343575@gmail.com>
 ---
- .../src/render_encoder.rs                     | 90 ++++++++++++-------
- .../metal2vulkan-runtime/src/tests/fetch.rs   | 66 +++++++++++++-
- 2 files changed, 120 insertions(+), 36 deletions(-)
+ .../src/render_encoder.rs                     | 28 +++++++--
+ .../metal2vulkan-runtime/src/tests/fetch.rs   | 57 +++++++++++++++++++
+ 2 files changed, 80 insertions(+), 5 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index efd2b98b6718e8f68ea3d1aca6b94d4dddd0bd43..7123a9449efd6e010f71171cc3d72a0fd3a31a51 100644
+index 9f4abb7271a05b07087242a3d6a6d664e9528f62..0d5ebe8d74c521476b9eede6a50628fc558f6461 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -3315,7 +3315,13 @@ impl RenderCommandEncoder {
+@@ -3348,7 +3348,13 @@ impl RenderCommandEncoder {
          if self.drew {
              self.shadowed.iter_mut().for_each(Shadowed::barrier);
          }
@@ -34,7 +34,7 @@ index efd2b98b6718e8f68ea3d1aca6b94d4dddd0bd43..7123a9449efd6e010f71171cc3d72a0f
              self.pixel_owed = true;
              if let Some(building) = self.building.as_mut() {
                  building.count(Metric::FetchRestartsSkipped);
-@@ -4274,6 +4280,16 @@ impl RenderCommandEncoder {
+@@ -4320,6 +4326,16 @@ impl RenderCommandEncoder {
          (topology, restart): (vk::PrimitiveTopology, bool),
          call: Call<'_>,
          instances: Option<[u32; 2]>,
@@ -50,123 +50,50 @@ index efd2b98b6718e8f68ea3d1aca6b94d4dddd0bd43..7123a9449efd6e010f71171cc3d72a0f
 +        split_fetch: bool,
      ) -> Result<(), Error> {
          // Whether the draw before this one was a split framebuffer-fetch draw; any draw
-         // ends that, and a split one sets it again once its triangles are recorded.
-@@ -4414,26 +4430,31 @@ impl RenderCommandEncoder {
-             && !draws.reads_primitive_id
-             && !draws.writes_memory
-             && draws.stencil_bit.is_none();
--        if separate_fetch_triangles {
-+        if split_fetch && separate_fetch_triangles {
-             match call {
-                 Call::Direct {
-                     vertex_start,
-                     vertex_count,
-                 } if !draws.reads_draw_bases
--                    && vertex_count > 3
-+                    && vertex_count >= 3
-                     && vertex_count.is_multiple_of(3)
-                     && vertex_start.checked_add(vertex_count).is_some() =>
-                 {
--                    self.order_fetch_split(fetch_split_tail)?;
--                    for offset in (0..vertex_count).step_by(3) {
--                        self.draw(
--                            (topology, restart),
--                            Call::Direct {
--                                vertex_start: vertex_start + offset,
--                                vertex_count: 3,
--                            },
--                            instances,
--                        )?;
-+                    if vertex_count == 3 {
-+                        self.draw_one((topology, restart), call, instances, false)?;
-+                    } else {
-+                        self.order_fetch_split(fetch_split_tail)?;
-+                        for offset in (0..vertex_count).step_by(3) {
-+                            self.draw_one(
-+                                (topology, restart),
-+                                Call::Direct {
-+                                    vertex_start: vertex_start + offset,
-+                                    vertex_count: 3,
-+                                },
-+                                instances,
-+                                false,
-+                            )?;
-+                        }
-                     }
-                     self.fetch_split_tail = true;
-                     return Ok(());
-@@ -4442,26 +4463,31 @@ impl RenderCommandEncoder {
-                     index_count,
-                     indices,
-                     base_vertex,
--                } if index_count > 3 && index_count.is_multiple_of(3) => {
--                    let size = match indices.index_type {
--                        IndexType::UInt16 => 2,
--                        IndexType::UInt32 => 4,
--                    };
--                    self.order_fetch_split(fetch_split_tail)?;
--                    for offset in (0..index_count).step_by(3) {
--                        let indices = IndexBuffer {
--                            offset: indices.offset + u64::from(offset) * size,
--                            ..indices
-+                } if index_count >= 3 && index_count.is_multiple_of(3) => {
-+                    if index_count == 3 {
-+                        self.draw_one((topology, restart), call, instances, false)?;
-+                    } else {
-+                        self.order_fetch_split(fetch_split_tail)?;
-+                        let size = match indices.index_type {
-+                            IndexType::UInt16 => 2,
-+                            IndexType::UInt32 => 4,
-                         };
--                        self.draw(
--                            (topology, restart),
--                            Call::Indexed {
--                                index_count: 3,
--                                indices,
--                                base_vertex,
--                            },
--                            instances,
--                        )?;
-+                        for offset in (0..index_count).step_by(3) {
-+                            let indices = IndexBuffer {
-+                                offset: indices.offset + u64::from(offset) * size,
-+                                ..indices
-+                            };
-+                            self.draw_one(
-+                                (topology, restart),
-+                                Call::Indexed {
-+                                    index_count: 3,
-+                                    indices,
-+                                    base_vertex,
-+                                },
-+                                instances,
-+                                false,
-+                            )?;
-+                        }
-                     }
-                     self.fetch_split_tail = true;
-                     return Ok(());
+         // ends that, and a split one sets it again once its pieces are recorded.
+@@ -4464,7 +4480,8 @@ impl RenderCommandEncoder {
+         // instance in Vulkan as in Metal, and its own primitives, a strip's restarts included. A
+         // function that reads the base instance, or a binding that steps by other than one
+         // instance, would see the split.
+-        let split_instances = separate_fetches
++        let split_instances = split_fetch
++            && separate_fetches
+             && !draws.reads_draw_bases
+             && !draws.divided
+             && instances
+@@ -4481,7 +4498,8 @@ impl RenderCommandEncoder {
+             );
+         // The triangles of each instance recorded, where they are split too.
+         let triangles = match call {
+-            _ if !separate_fetches
++            _ if !split_fetch
++                || !separate_fetches
+                 || topology != vk::PrimitiveTopology::TRIANGLE_LIST
+                 || restart
+                 || !(split_instances || instances.is_some_and(|[count, _]| count == 1)) =>
+@@ -4500,7 +4518,7 @@ impl RenderCommandEncoder {
+         .filter(|&vertices| vertices > 3 && vertices.is_multiple_of(3))
+         .map(|vertices| vertices / 3);
+         if let Some([count, base]) = instances.filter(|_| split_instances || triangles.is_some()) {
+-            self.order_fetch_split(fetch_split_tail)?;
++            self.order_fetch_split(fetch_split_tail || self.fetch_tail)?;
+             for instance in 0..count {
+                 for triangle in 0..triangles.unwrap_or(1) {
+                     let piece = match call {
+@@ -4528,7 +4546,7 @@ impl RenderCommandEncoder {
+                         }
+                         whole => whole,
+                     };
+-                    self.draw((topology, restart), piece, Some([1, base + instance]))?;
++                    self.draw_one((topology, restart), piece, Some([1, base + instance]), false)?;
+                 }
+             }
+             // The in-pass barrier orders an instance drawn whole as it orders a triangle, so a
 diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
-index 49988aaeba63a5de43fcffe90e05781414f50603..a95463db5d5d593af2009388978fea958e9b9201 100644
+index f0e7649ec69619dc6d0298732f05017e618cddbc..39d582a3a7b6a995c2746231c8179f8b084bb502 100644
 --- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
-@@ -20,10 +20,11 @@ pub(crate) mod on_device {
-     use crate::texture::TextureObject;
-     use crate::{
-         Buffer, BufferLayout, ClearColor, ColorAttachmentDescriptor, CommandQueue, Device,
--        DeviceOptions, DrawKind, Error, ExportHandle, FunctionDescriptor, Gap, IndexClass,
--        Instance, Library, LoadAction, MemoryClass, PixelFormat, PlaneSpec, PrimitiveType, Region,
--        RenderPassDescriptor, RenderPipelineDescriptor, StageSource, SurfaceForm, SurfaceSpec,
--        Texture, TextureDescriptor, TexturePlace, TextureType, TextureUsage, VisibilityResultMode,
-+        DeviceOptions, DrawKind, Error, ExportHandle, FunctionDescriptor, Gap, IndexBuffer,
-+        IndexClass, IndexType, Instance, Library, LoadAction, MemoryClass, PixelFormat, PlaneSpec,
-+        PrimitiveType, Region, RenderPassDescriptor, RenderPipelineDescriptor, StageSource,
-+        SurfaceForm, SurfaceSpec, Texture, TextureDescriptor, TexturePlace, TextureType,
-+        TextureUsage, VisibilityResultMode,
-     };
-     use metal2vulkan_devtools::{engine_dir, llvm_assemble_text, AssembleError};
- 
-@@ -406,7 +407,64 @@ pub(crate) mod on_device {
+@@ -407,7 +407,64 @@ pub(crate) mod on_device {
                  "{name}: both draws see every earlier write"
              );
  

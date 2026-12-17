@@ -17,10 +17,10 @@ Signed-off-by: google-labs-stitch[bot] <315546542+google-labs-stitch[bot]@users.
  1 file changed, 15 insertions(+), 11 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index e38fb30b487ed4e782918630cf5312b85522770b..9bc640e65b78b1b5a4c1039a8243a278940fae0f 100644
+index 1c8a4e667580b1aa91d49b1d470aab889920eeaa..e044e90ecf88a5f4ddb83708de0589f9cbcb576e 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -2268,7 +2268,7 @@ static PASS_LINE_LAST: crate::core::sync::Mutex<Option<(std::time::Instant, [u64
+@@ -2276,7 +2276,7 @@ static PASS_LINE_LAST: crate::core::sync::Mutex<Option<(std::time::Instant, [u64
      crate::core::sync::Mutex::new(None);
  
  /// How many figures the pass line carries ([`pass_figures`]).
@@ -29,7 +29,7 @@ index e38fb30b487ed4e782918630cf5312b85522770b..9bc640e65b78b1b5a4c1039a8243a278
  
  /// The figures of `m` the pass line carries, in its order.
  fn pass_figures(m: &rt::Metrics) -> [u64; PASS_FIGURES] {
-@@ -2284,19 +2284,23 @@ fn pass_figures(m: &rt::Metrics) -> [u64; PASS_FIGURES] {
+@@ -2292,19 +2292,23 @@ fn pass_figures(m: &rt::Metrics) -> [u64; PASS_FIGURES] {
          m.plane_copy_in_bytes + m.plane_copy_out_bytes,
          m.resolves,
          m.gpu_run_nanos,
@@ -61,7 +61,7 @@ index e38fb30b487ed4e782918630cf5312b85522770b..9bc640e65b78b1b5a4c1039a8243a278
  pub fn write_pass_line() {
      let Some(m) = metrics() else {
          return;
-@@ -2309,9 +2313,9 @@ pub fn write_pass_line() {
+@@ -2317,9 +2321,9 @@ pub fn write_pass_line() {
      let d: Vec<u64> = (now.1.iter()).zip(was.iter()).map(|(a, b)| a.saturating_sub(*b)).collect();
      let mib = |b: u64| b as f64 / 1048576.0;
      let line = format!(

@@ -13,9 +13,9 @@ Upstream-Status: Pending
 Signed-off-by: google-labs-stitch[bot] <315546542+google-labs-stitch[bot]@users.noreply.github.com>
 ---
  crates/metal2vulkan-runtime/src/device.rs     |  28 ++++-
- .../src/render_encoder.rs                     |  21 ++--
+ .../src/render_encoder.rs                     |  27 ++---
  .../metal2vulkan-runtime/src/tests/fetch.rs   | 113 ++++++++++++++++++
- 3 files changed, 150 insertions(+), 12 deletions(-)
+ 3 files changed, 151 insertions(+), 17 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
 index 0249c6c56b593d03d8cc0bb2c98219a9d466348a..6f305c389228c27ba90fc607452a0c150516e034 100644
@@ -87,10 +87,10 @@ index 0249c6c56b593d03d8cc0bb2c98219a9d466348a..6f305c389228c27ba90fc607452a0c15
              counters,
              ticks,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 7123a9449efd6e010f71171cc3d72a0fd3a31a51..3cffc9f472cfaee06026901bb32fd93f0ded140f 100644
+index 0d5ebe8d74c521476b9eede6a50628fc558f6461..15e1746e18c2a7c032cc52b602f9d88cd3cecb91 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -3299,16 +3299,17 @@ impl RenderCommandEncoder {
+@@ -3327,21 +3327,18 @@ impl RenderCommandEncoder {
          Ok(())
      }
  
@@ -102,22 +102,28 @@ index 7123a9449efd6e010f71171cc3d72a0fd3a31a51..3cffc9f472cfaee06026901bb32fd93f
      ///
 -    /// No restart where the draw before this one, in this rendering instance, was itself a
 -    /// split framebuffer-fetch draw (`tail`): the in-pass barrier, which orders each split
--    /// triangle's reads after the one before it, orders this draw's first triangle the same way.
--    /// Each restart stores and loads every attachment over the whole render area, a tiler's
+-    /// instance's or triangle's reads after the one before it, orders this draw's first the same
+-    /// way. Each restart stores and loads every attachment over the whole render area, a tiler's
 -    /// costliest step, and Core Animation's material and blur layers draw one such draw after
 -    /// another (`Metrics::fetch_restarts_skipped` counts the restarts so left out). The first
 -    /// split of a rendering instance still orders the load.
-+    /// On Qualcomm proprietary drivers (`fetch_split_restarts`, e.g. Adreno 750), a split fetch
-+    /// draw after an ordinary draw still restarts the rendering to avoid black edges on rounded
-+    /// corners and widget edges. On non-Qualcomm unordered drivers (such as Samsung Xclipse 940),
-+    /// and whenever the draw before this one in this rendering instance was itself a split
-+    /// framebuffer-fetch draw (`tail`), an in-pass `BY_REGION` barrier (`pixel_owed = true`)
-+    /// orders the reads without storing and reloading every attachment over the whole render
-+    /// area (`Metrics::fetch_restarts_skipped` counts the restarts so left out).
+-    ///
+-    /// A framebuffer-fetch draw with nothing to split restarts too where an ordinary draw came
+-    /// before it in this rendering instance: on Adreno 750 the in-pass barrier alone does not
+-    /// always show its reads what that draw wrote. Core Animation blits a path's coverage in as
+-    /// many instances as its clip leaves, and where that is one the path went missing.
++    /// On Qualcomm proprietary drivers (`fetch_split_restarts`, e.g. Adreno 750), a split or
++    /// whole framebuffer-fetch draw after an ordinary draw still restarts the rendering to avoid
++    /// black edges on rounded corners, widget edges, and missing path coverage. On non-Qualcomm
++    /// unordered drivers (such as Samsung Xclipse 940), and whenever the draw before this one in
++    /// this rendering instance was itself a framebuffer-fetch draw (`tail`), an in-pass
++    /// `BY_REGION` barrier (`pixel_owed = true`) orders the reads without storing and reloading
++    /// every attachment over the whole render area (`Metrics::fetch_restarts_skipped` counts the
++    /// restarts so left out).
      fn order_fetch_split(&mut self, tail: bool) -> Result<(), Error> {
          // The first split must order the load even before the first draw has begun rendering.
          self.rendering()?;
-@@ -3321,7 +3322,7 @@ impl RenderCommandEncoder {
+@@ -3354,7 +3351,7 @@ impl RenderCommandEncoder {
              // and restarting an empty render pass.
              return Ok(());
          }
@@ -127,10 +133,10 @@ index 7123a9449efd6e010f71171cc3d72a0fd3a31a51..3cffc9f472cfaee06026901bb32fd93f
              if let Some(building) = self.building.as_mut() {
                  building.count(Metric::FetchRestartsSkipped);
 diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
-index a95463db5d5d593af2009388978fea958e9b9201..6847d673025d420cdd7b626e3f79f8cc66a5bd9a 100644
+index 39d582a3a7b6a995c2746231c8179f8b084bb502..eb9086714ed40919272659f4a40bb8910668e2c3 100644
 --- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
-@@ -1714,4 +1714,117 @@ define <{ <4 x i32>, <4 x i32> }> @fetch_mixed(<4 x i32> %in_place, <4 x i32> %s
+@@ -2052,4 +2052,117 @@ define <{ <4 x i32>, <4 x i32> }> @fetch_mixed(<4 x i32> %in_place, <4 x i32> %s
              );
          });
      }
