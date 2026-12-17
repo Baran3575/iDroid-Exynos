@@ -48,7 +48,7 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  create mode 100644 crates/metal2vulkan-runtime/src/tests/announced_overs.rs
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 6465c170e93120887422adca7d5cf8ba6593c345..5650a2bd02fa8a179f8a2a3e832950096f4bedfe 100644
+index 8f3b46ebbf80d1efae2be52a7d0c160f49fa3fdd..0a942750047356bc854609d3c34b0e72e4ea2515 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
 @@ -2756,6 +2756,19 @@ that may reach one through a handle (`Metrics::two_plane_contents`,

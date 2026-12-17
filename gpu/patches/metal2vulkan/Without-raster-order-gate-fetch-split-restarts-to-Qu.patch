@@ -15,10 +15,11 @@ Signed-off-by: google-labs-stitch[bot] <315546542+google-labs-stitch[bot]@users.
  crates/metal2vulkan-runtime/src/device.rs     |  28 ++++-
  .../src/render_encoder.rs                     |  27 ++---
  .../metal2vulkan-runtime/src/tests/fetch.rs   | 113 ++++++++++++++++++
- 3 files changed, 151 insertions(+), 17 deletions(-)
+ .../src/tests/one_path.rs                     |   2 +-
+ 4 files changed, 152 insertions(+), 18 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30..4b3b2066e194572a53983daeccc5e51c429e74da 100644
+index 0ca43d7aa9c343060edb947f097f0cb9fdedf2f5..0378c728410234b6e367e3d4404d853c2aa63cd1 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -281,6 +281,11 @@ pub(crate) struct Core {
@@ -53,7 +54,7 @@ index 5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30..4b3b2066e194572a53983daeccc5e51c
  /// Takes a lock. A panic while another thread held it leaves what it guards usable (a queue, the
  /// pool's lists, the claims), so the lock is taken whatever that thread left behind.
  pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-@@ -1195,17 +1213,22 @@ impl Device {
+@@ -1195,6 +1213,10 @@ impl Device {
          };
          let qualcomm = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
          let adreno_two_subpasses = qualcomm;
@@ -62,23 +63,27 @@ index 5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30..4b3b2066e194572a53983daeccc5e51c
 +            std::env::var_os("M2V_FETCH_SPLIT_RESTART").as_deref(),
 +        );
          let rebinds_arrays = qualcomm;
+         // On aarch64 Android, data caches are architecturally PIPT (ARMv8-A/v9-A DDI 0487, D4.4)
+         // so cache maintenance to Point of Coherency covers all virtual aliases of the same
+@@ -1207,14 +1229,15 @@ impl Device {
          let driver_id = vulkan12.driver_id.as_raw();
          if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
              eprintln!(
--                "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} tile_image_color_read={} raster_order={} adreno_two_subpasses={}",
-+                "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} tile_image_color_read={} raster_order={} adreno_two_subpasses={} fetch_split_restarts={}",
+-                "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} tile_image_color_read={} raster_order={} adreno_two_subpasses={} non_coherent_host_import={}",
++                "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} tile_image_color_read={} raster_order={} adreno_two_subpasses={} non_coherent_host_import={} fetch_split_restarts={}",
                  driver_id,
                  driver_version,
                  capabilities.feedback_loop,
                  capabilities.tile_image_color_read,
                  capabilities.raster_order,
--                adreno_two_subpasses
-+                adreno_two_subpasses,
+                 adreno_two_subpasses,
+-                imports.non_coherent_host_import
++                imports.non_coherent_host_import,
 +                fetch_split_restarts
              );
          }
-         // On aarch64 Android with a Mali driver, ARM's proprietary one or Mesa's PanVK, data
-@@ -1263,6 +1286,7 @@ impl Device {
+         let resolve_modes = ResolveModes {
+@@ -1257,6 +1280,7 @@ impl Device {
              device_local,
              unified_memory,
              adreno_two_subpasses,
@@ -254,3 +259,16 @@ index 39d582a3a7b6a995c2746231c8179f8b084bb502..eb9086714ed40919272659f4a40bb891
 +        Some(OsStr::new("0"))
 +    ));
  }
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index 7ab84afa5eafac1a8506924508f507c740b928b6..6837e265ffe849de3cfb28638c27b98b2008e6e3 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -113,7 +113,7 @@ const ALLOWED: &[(&str, &str)] = &[
+     ),
+     (
+         "metal2vulkan-runtime/src/device.rs",
+-        "\"metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} tile_image_color_read={} raster_order={} adreno_two_subpasses={} non_coherent_host_import={}\",",
++        "\"metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} tile_image_color_read={} raster_order={} adreno_two_subpasses={} non_coherent_host_import={} fetch_split_restarts={}\",",
+     ),
+     ("metal2vulkan-runtime/src/device.rs", "driver_id,"),
+     ("metal2vulkan-runtime/src/device.rs", "driver_version,"),

@@ -29,7 +29,7 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  5 files changed, 379 insertions(+), 23 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 409c66fcb0e7e53b18153082c409d796899598e1..06b5383552d8071c60d9739f047179936cc113c8 100644
+index de9853849a61846c7799b695b0e96e10f44bc083..a8dd52b7fed1879d8c1c02323283aaf2b91af493 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
 @@ -8320,6 +8320,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
@@ -498,7 +498,7 @@ index 523c6509a371df7f824a3532883932e7e0ca322a..26f3ec803d8e1b079556c3e39af9c2f1
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 6c9b9f098e202710cb607e070d3c0752fb621092..fe1bdb08e48398aa8624c9218ad6f972cec69adc 100644
+index ea650ea00dbd6c34f793b95c14fb7382c321dd37..c16b192466d92f7d9cafd002851e9aeccad0c961 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -1235,6 +1235,8 @@ impl Device {

@@ -12,7 +12,7 @@ Signed-off-by: citrine <111177829+ci-r@users.noreply.github.com>
  1 file changed, 27 insertions(+), 16 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 9670b3359c0f75e3ee17468a68cdc46083730613..6c9b9f098e202710cb607e070d3c0752fb621092 100644
+index 3377384dc2be2567e3de84d5f411a4388d32e68b..ea650ea00dbd6c34f793b95c14fb7382c321dd37 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -246,6 +246,8 @@ fn role(core: &Arc<Core>) -> Role {

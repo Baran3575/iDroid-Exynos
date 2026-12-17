@@ -10,12 +10,12 @@ Signed-off-by: ApplicationCoding <76902392+ApplicationCoding@users.noreply.githu
 Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
 Signed-off-by: weishu <twsxtd@gmail.com>
 ---
- crates/metal2vulkan-runtime/src/device.rs      | 16 +++++++++++++++-
+ crates/metal2vulkan-runtime/src/device.rs      | 17 ++++++++++++++++-
  .../metal2vulkan-runtime/src/tests/one_path.rs | 18 ++++++++++++++++++
- 2 files changed, 33 insertions(+), 1 deletion(-)
+ 2 files changed, 34 insertions(+), 1 deletion(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 56c794251f1791739ac8367fc3df807ff233f6bb..23d2847fa461a8d6454610b75d30c9bbd4e6d5a0 100644
+index 015907842a7d410ba3863d02fd22902dd1c84376..82680909ed166740e75b956d9b5ddbb9df4018df 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -1019,6 +1019,7 @@ impl Device {
@@ -26,27 +26,35 @@ index 56c794251f1791739ac8367fc3df807ff233f6bb..23d2847fa461a8d6454610b75d30c9bb
          let max_allocations = properties.properties.limits.max_memory_allocation_count;
          let granularity = properties.properties.limits.buffer_image_granularity;
          let atom = properties.properties.limits.non_coherent_atom_size;
-@@ -1173,6 +1174,19 @@ impl Device {
+@@ -1173,6 +1174,7 @@ impl Device {
              max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
              max_vertex_stride: limits.max_vertex_input_binding_stride,
          };
 +        let adreno_two_subpasses = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
+         // On aarch64 Android, data caches are architecturally PIPT (ARMv8-A/v9-A DDI 0487, D4.4)
+         // so cache maintenance to Point of Coherency covers all virtual aliases of the same
+         // physical page (including cross-process memfd mappings), and vkMapMemory maps
+@@ -1181,6 +1183,19 @@ impl Device {
+         // Keep HOST_COHERENT-only on other platforms.
+         imports.non_coherent_host_import =
+             cfg!(all(target_os = "android", target_arch = "aarch64")) && coherence.is_some();
 +        let driver_id = vulkan12.driver_id.as_raw();
 +        if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
 +            eprintln!(
-+                "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} tile_image_color_read={} raster_order={} adreno_two_subpasses={}",
++                "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} tile_image_color_read={} raster_order={} adreno_two_subpasses={} non_coherent_host_import={}",
 +                driver_id,
 +                driver_version,
 +                capabilities.feedback_loop,
 +                capabilities.tile_image_color_read,
 +                capabilities.raster_order,
-+                adreno_two_subpasses
++                adreno_two_subpasses,
++                imports.non_coherent_host_import
 +            );
 +        }
-         // On aarch64 Android with ARM's proprietary Mali driver, data caches are architecturally
-         // PIPT (ARMv8-A/v9-A DDI 0487, D4.4) so cache maintenance to Point of Coherency covers
-         // all virtual aliases of the same physical page (including cross-process memfd mappings),
-@@ -1219,7 +1233,7 @@ impl Device {
+         let resolve_modes = ResolveModes {
+             depth: vulkan12.supported_depth_resolve_modes,
+             stencil: vulkan12.supported_stencil_resolve_modes,
+@@ -1218,7 +1233,7 @@ impl Device {
              coherence,
              device_local,
              unified_memory,
@@ -56,7 +64,7 @@ index 56c794251f1791739ac8367fc3df807ff233f6bb..23d2847fa461a8d6454610b75d30c9bb
              ticks,
              calibrated,
 diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
-index b48446e3747adcfd6efc1e37775fa6b83e712533..21a3f2c10997ee07358320411014f3b50e333cc6 100644
+index b48446e3747adcfd6efc1e37775fa6b83e712533..c8f7289d148bc087f1d88cb73ac77bf8ca190557 100644
 --- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
 @@ -94,6 +94,24 @@ const ALLOWED: &[(&str, &str)] = &[
@@ -77,7 +85,7 @@ index b48446e3747adcfd6efc1e37775fa6b83e712533..21a3f2c10997ee07358320411014f3b5
 +    ),
 +    (
 +        "metal2vulkan-runtime/src/device.rs",
-+        "\"metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} tile_image_color_read={} raster_order={} adreno_two_subpasses={}\",",
++        "\"metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} tile_image_color_read={} raster_order={} adreno_two_subpasses={} non_coherent_host_import={}\",",
 +    ),
 +    ("metal2vulkan-runtime/src/device.rs", "driver_id,"),
 +    ("metal2vulkan-runtime/src/device.rs", "driver_version,"),

@@ -459,7 +459,7 @@ index f626ed5f21f7589e8c3b5893e5720a8f3ce53ea3..e5429ae5428e6320905037136251d955
          if self.pass.resolving {
              for _ in self.pass.resolves() {
 diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
-index 21a3f2c10997ee07358320411014f3b50e333cc6..4aec089bf3b1c1711860ecab43fc7fdbcb0bfc56 100644
+index c8f7289d148bc087f1d88cb73ac77bf8ca190557..7ab84afa5eafac1a8506924508f507c740b928b6 100644
 --- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
 @@ -89,6 +89,11 @@ const ALLOWED: &[(&str, &str)] = &[

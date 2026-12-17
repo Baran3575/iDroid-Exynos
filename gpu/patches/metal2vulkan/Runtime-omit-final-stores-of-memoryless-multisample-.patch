@@ -34,7 +34,7 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  6 files changed, 194 insertions(+), 27 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 230373fce8056dcf9fac9834cf2f33aa81a51de6..409c66fcb0e7e53b18153082c409d796899598e1 100644
+index b7ae64268b2aa226949516f7cbebf3df8f55cfc2..de9853849a61846c7799b695b0e96e10f44bc083 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
 @@ -7728,10 +7728,11 @@ cache is answered compile-required on both.
