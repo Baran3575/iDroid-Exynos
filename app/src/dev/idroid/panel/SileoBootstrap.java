@@ -306,24 +306,32 @@ final class SileoBootstrap {
     }
 
     private static boolean parentInsideRoot(File dst, File destRoot, String rootCanon) throws IOException {
-        File ancestor = dst.getParentFile();
-        while (ancestor != null && !Files.exists(ancestor.toPath(), LinkOption.NOFOLLOW_LINKS)
-                && !ancestor.equals(destRoot)) {
-            ancestor = ancestor.getParentFile();
+        for (File cur = dst.getParentFile(); cur != null; cur = cur.getParentFile()) {
+            if (Files.exists(cur.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                if (Files.isSymbolicLink(cur.toPath()) && !Files.exists(cur.toPath())) {
+                    return false;
+                }
+                String canon = cur.getCanonicalPath();
+                if (!canon.equals(rootCanon) && !canon.startsWith(rootCanon + File.separator)) {
+                    return false;
+                }
+            }
+            if (cur.equals(destRoot)) return true;
         }
-        if (ancestor == null) return false;
-        if (Files.isSymbolicLink(ancestor.toPath()) && !Files.exists(ancestor.toPath())) {
-            return false;
-        }
-        String canon = ancestor.getCanonicalPath();
-        return canon.equals(rootCanon) || canon.startsWith(rootCanon + File.separator);
+        return false;
     }
 
     private static void mkdirs0755(File dir, File stopAt, ModeSetter modes) throws IOException {
         if (dir == null) return;
+        String stopCanon = stopAt.getCanonicalPath();
         if (!dir.isDirectory()) dir.mkdirs();
         for (File d = dir; d != null; d = d.getParentFile()) {
-            if (d.isDirectory()) modes.setMode(d, 0755, true);
+            if (d.isDirectory()) {
+                String canon = d.getCanonicalPath();
+                if (canon.equals(stopCanon) || canon.startsWith(stopCanon + File.separator)) {
+                    modes.setMode(d, 0755, true);
+                }
+            }
             if (d.equals(stopAt)) break;
         }
     }
