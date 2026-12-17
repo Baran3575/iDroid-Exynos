@@ -305,6 +305,20 @@ final class SileoBootstrap {
         return false;
     }
 
+    private static boolean parentInsideRoot(File dst, File destRoot, String rootCanon) throws IOException {
+        File ancestor = dst.getParentFile();
+        while (ancestor != null && !Files.exists(ancestor.toPath(), LinkOption.NOFOLLOW_LINKS)
+                && !ancestor.equals(destRoot)) {
+            ancestor = ancestor.getParentFile();
+        }
+        if (ancestor == null) return false;
+        if (Files.isSymbolicLink(ancestor.toPath()) && !Files.exists(ancestor.toPath())) {
+            return false;
+        }
+        String canon = ancestor.getCanonicalPath();
+        return canon.equals(rootCanon) || canon.startsWith(rootCanon + File.separator);
+    }
+
     private static void mkdirs0755(File dir, File stopAt, ModeSetter modes) throws IOException {
         if (dir == null) return;
         if (!dir.isDirectory()) dir.mkdirs();
@@ -356,12 +370,15 @@ final class SileoBootstrap {
             }
 
             File dst = new File(destRoot, name);
-            if (hasParentTraversal(name) || !dst.getPath().startsWith(destRoot.getPath() + File.separator)) {
+            if (hasParentTraversal(name)
+                    || !dst.getPath().startsWith(destRoot.getPath() + File.separator)
+                    || !parentInsideRoot(dst, destRoot, rootCanon)) {
                 skipTarPayload(in, size);
                 continue;
             }
 
             if (type == '5') {
+                if (Files.isSymbolicLink(dst.toPath())) Files.deleteIfExists(dst.toPath());
                 mkdirs0755(dst, destRoot, modes);
                 if (mode > 0) modes.setMode(dst, mode, true);
                 skipTarPayload(in, size);
