@@ -321,45 +321,107 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   return ok;
 }
 
+void give_connection(int fd, uint32_t generation, bool good);
+
 // A connection of this process's client for one call, the client opened at the first.
 // When require_open is true, returns -2 if the shared client has no open contexts (g_opens == 0).
 int take_connection(uint32_t* generation, bool require_open = false) {
-  std::lock_guard<std::mutex> hold(g_lock);
-  if (require_open && g_opens == 0) return -2;
-  *generation = g_generation;
-  if (!g_idle.empty()) {
-    int fd = g_idle.back();
-    g_idle.pop_back();
-    g_busy.push_back(fd);
+  for (;;) {
+    uint32_t gen = 0;
+    uint64_t client = 0, key = 0;
+    int fd = -1;
+    {
+      std::lock_guard<std::mutex> hold(g_lock);
+      if (require_open && g_opens == 0) return -2;
+      if (!g_idle.empty()) {
+        *generation = g_generation;
+        fd = g_idle.back();
+        g_idle.pop_back();
+        g_busy.push_back(fd);
+        return fd;
+      }
+      gen = g_generation;
+      client = g_client;
+      key = g_key;
+      // Track the socket in g_busy before unlocking so end_client() and reset_after_fork()
+      // can shut down or close connections that are still connecting or handshaking.
+      fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+      if (fd < 0) {
+        logf("ikernel: the GPU's host at %s is gone (errno %d)", g_host.c_str(), errno);
+        return -1;
+      }
+      g_busy.push_back(fd);
+    }
+
+    if (!connect_host(fd)) {
+      const int err = errno;
+      give_connection(fd, gen, false);
+      logf("ikernel: the GPU's host at %s is gone (errno %d)", g_host.c_str(), err);
+      return -1;
+    }
+
+    gpulink::Request rq{};
+    rq.magic = gpulink::kMagic;
+    rq.op = client ? gpulink::kAttach : gpulink::kOpen;
+    rq.client = client;
+    rq.key = key;
+    gpulink::Reply rp{};
+    std::vector<uint8_t> bytes;
+    int region = -1;
+    const bool ok = exchange(fd, rq, nullptr, rp, bytes, &region) && rp.result == 0 &&
+                    (client || (region >= 0 && rp.client != 0));
+    if (!ok) {
+      if (region >= 0) ::close(region);
+      give_connection(fd, gen, false);
+      return -1;
+    }
+
+    int err_ret = 0;
+    bool retry = false;
+    {
+      std::lock_guard<std::mutex> hold(g_lock);
+      if (gen != g_generation) {
+        auto it = std::find(g_busy.begin(), g_busy.end(), fd);
+        if (it != g_busy.end()) {
+          *it = g_busy.back();
+          g_busy.pop_back();
+        }
+        err_ret = (require_open && g_opens == 0) ? -2 : -1;
+      } else if (!client) {
+        if (!g_client) {
+          g_client = rp.client;
+          g_key = rp.key;
+          g_region_fd = region;
+          region = -1;
+          *generation = gen;
+          return fd;
+        }
+        // Another thread opened the client while we were unlocked: discard the duplicate
+        // kOpen socket and region fd, then retry to attach to the winning client.
+        auto it = std::find(g_busy.begin(), g_busy.end(), fd);
+        if (it != g_busy.end()) {
+          *it = g_busy.back();
+          g_busy.pop_back();
+        }
+        retry = true;
+      } else {
+        *generation = gen;
+      }
+    }
+
+    if (err_ret != 0) {
+      if (region >= 0) ::close(region);
+      ::close(fd);
+      return err_ret;
+    }
+    if (retry) {
+      if (region >= 0) ::close(region);
+      ::close(fd);
+      continue;
+    }
+    if (region >= 0) ::close(region);
     return fd;
   }
-  int fd = dial();
-  if (fd < 0) {
-    logf("ikernel: the GPU's host at %s is gone (errno %d)", g_host.c_str(), errno);
-    return -1;
-  }
-  gpulink::Request rq{};
-  rq.magic = gpulink::kMagic;
-  rq.op = g_client ? gpulink::kAttach : gpulink::kOpen;
-  rq.client = g_client;
-  rq.key = g_key;
-  gpulink::Reply rp{};
-  std::vector<uint8_t> bytes;
-  int region = -1;
-  if (!exchange(fd, rq, nullptr, rp, bytes, &region) || rp.result != 0 || (!g_client && region < 0)) {
-    if (region >= 0) ::close(region);
-    ::close(fd);
-    return -1;
-  }
-  if (!g_client) {
-    g_client = rp.client;
-    g_key = rp.key;
-    g_region_fd = region;
-  } else if (region >= 0) {
-    ::close(region);
-  }
-  g_busy.push_back(fd);
-  return fd;
 }
 
 void give_connection(int fd, uint32_t generation, bool good) {
