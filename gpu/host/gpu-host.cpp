@@ -103,6 +103,7 @@
 #include "frame_trace.hpp"
 #include "gpu_perf.hpp"
 #include "peer_watch.hpp"
+#include "surface_order_gate.hpp"
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
 // library or the driver. Each thread writes its own, one at a time.
@@ -202,6 +203,12 @@ constexpr uint64_t kSurfaceRunsFrom = kSurfaceSpan + RGFX_SURFACE_HOLD_ROOM;
 constexpr uint64_t kSurfaceTotal = kSurfaceRunsFrom + 0x1000;
 constexpr uint64_t kSurfaceTaken = (kSurfaceTotal + kPage - 1) & ~(kPage - 1);
 constexpr uint64_t kSurfaceClientsAt = 12, kSurfaceGenAt = 16;  // in the block's header
+static_assert(idroid::kSurfaceWriterSlots == RGFX_SURFACE_WRITER_SLOTS,
+              "surface writer slot count matches wire");
+static_assert(idroid::kSurfaceWritersBytes == sizeof(RgfxSurfaceWriters),
+              "surface writers record size matches wire");
+static_assert(idroid::kSurfaceNoWritersOffset == RGFX_SURFACE_NO_WRITERS,
+              "no-writers sentinel matches wire");
 constexpr uint32_t kDisplayRing = 0x4000;
 // The record ikernel reads a device from (kernel/gpu.cpp).
 struct Record {
@@ -379,6 +386,8 @@ struct Client {
   std::map<uint64_t, std::pair<uint64_t, uint64_t>> calls_noted;  // op << 32 | selector -> count, microseconds
   std::map<uint32_t, uint64_t> submits_noted;  // -v: a Submit's message type -> count
   uint64_t refusal_cache_hits = 0;             // -v: cached pipeline refusals answered without posting
+  uint64_t surface_wait_count = 0;             // -v: fallback waits in wait_for_surface_writers
+  uint64_t surface_wait_us = 0;                // -v: microseconds spent in wait_for_surface_writers
   std::chrono::steady_clock::time_point calls_since;
   // And what was in the command buffers it posted meanwhile: encoders by kind, draws, bytes.
   uint64_t posted_buffers = 0, posted_bytes = 0, passes = 0, computes = 0, blits = 0, draws = 0, dispatches = 0;
@@ -1496,6 +1505,11 @@ class Host {
       had = c.has_context;
     }
     if (!had) return;
+    {
+      std::lock_guard<std::mutex> hold(surface_lock_);
+      for (auto& [id, b] : surfaces_)
+        prune_context_surface_writes(b.writes, c.context, RGFX_CONTEXT_OBJ_ID_SHIFT);
+    }
     surface_let_go_all(c);
     for (const Queue& q : queues) {
       RgfxObjectDestroy destroy = {};
@@ -1678,6 +1692,11 @@ class Host {
     if (c.refusal_cache_hits) {
       all += "; refusal cache hits " + std::to_string(c.refusal_cache_hits);
       c.refusal_cache_hits = 0;
+    }
+    if (c.surface_wait_count) {
+      all += format_surface_writer_waits(c.surface_wait_count, c.surface_wait_us);
+      c.surface_wait_count = 0;
+      c.surface_wait_us = 0;
     }
     if (!all.empty() && !asleep.empty()) all += ";";
     all += asleep;
@@ -2048,7 +2067,7 @@ class Host {
           memcpy(&texture, struct_in, sizeof texture);
           constexpr uint32_t kShaderRead = 1;
           if (texture.desc.usage == kShaderRead)
-            wait_for_surface_writers(c.context, texture.iosurface_id);
+            wait_for_surface_writers(c, texture.iosurface_id, texture.writers_offset);
         }
         bool deferred = false, shared_hit = false;
         RgfxPipelineReflection kept = {};
@@ -2951,23 +2970,37 @@ class Host {
   }
 
   // A read-only IOSurface view can reach the compositor before another context's
-  // render pass finishes. The two queues do not order the first sample after that write.
-  void wait_for_surface_writers(uint32_t context, uint32_t surface) {
-    std::vector<std::pair<uint64_t, uint64_t>> writes;
+  // render pass finishes. When RGFX_FEATURE_SURFACE_ORDER is active and the shared
+  // surface block's RgfxSurfaceWriters slots publish every active cross-context writer,
+  // the reader command buffer orders the sample on the GPU via RGFX_OP_SURFACE_ORDER.
+  // Fall back to waiting on the CPU only for writers not covered by GPU ordering.
+  void wait_for_surface_writers(Client& c, uint32_t surface, uint64_t writers_offset) {
+    SurfaceWriterList writes;
     {
       std::lock_guard<std::mutex> hold(surface_lock_);
       auto it = surfaces_.find(surface);
       if (it == surfaces_.end()) return;
-      for (const auto& w : it->second.writes)
-        if ((w.first >> RGFX_CONTEXT_OBJ_ID_SHIFT) != context) writes.push_back(w);
+      const SurfaceBlock& b = it->second;
+      const bool order_active = surfaces_in_place_ && (taken_ & RGFX_FEATURE_SURFACE_ORDER) != 0;
+      const bool reader_holds = !b.making && !b.releasing && b.holds.count(c.id) != 0;
+      writes = uncovered_surface_writers(order_active, reader_holds, writers_offset, kSurfaceSpan,
+                                         region_ + b.offset, c.context, RGFX_CONTEXT_OBJ_ID_SHIFT,
+                                         b.writes);
     }
     if (writes.empty()) return;
+    const auto began = g_verbose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     std::unique_lock<std::mutex> queues(lock_);
     const bool ready = queues_changed_.wait_for(queues, std::chrono::milliseconds(500), [&] {
       return std::none_of(writes.begin(), writes.end(), [&](const auto& w) {
         return still_runs(w.first, w.second);
       });
     });
+    if (g_verbose) {
+      const uint64_t wait_us = std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - began).count();
+      c.surface_wait_count++;
+      c.surface_wait_us += wait_us;
+    }
     if (!ready) VERBOSE("surface %u: a read view still has pending writes after 500 ms", surface);
   }
 

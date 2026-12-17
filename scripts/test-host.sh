@@ -85,6 +85,7 @@ HOST_TESTS="
   fchmodexttest
   displayrefreshtest
   displaygatetest
+  surfaceordergatetest
   clipboardrestoretest
   coalitionpolicytest
   systemeventtest
@@ -216,6 +217,7 @@ if [ -x "$CXX" ]; then
   link_test fchmodexttest  tests/host/fchmodexttest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
   link_test displayrefreshtest tests/host/displayrefreshtest.cpp
   link_test displaygatetest tests/host/displaygatetest.cpp
+  link_test surfaceordergatetest tests/host/surfaceordergatetest.cpp
   link_test clipboardrestoretest tests/host/clipboardrestoretest.cpp
   link_test coalitionpolicytest tests/host/coalitionpolicytest.cpp "$OBJ/proc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o"
   link_test systemeventtest tests/host/systemeventtest.cpp
@@ -421,6 +423,10 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/displaygatetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     tests/host/displaygatetest.cpp -o build/host/displaygatetest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/surfaceordergatetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/surfaceordergatetest.cpp -o build/host/surfaceordergatetest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/clipboardrestoretest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
