@@ -69,7 +69,7 @@ Signed-off-by: 茗菡 <zheyzxm@gmail.com>
  create mode 100644 crates/metal2vulkan-runtime/src/unseen.rs
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 59712be3e59f59f958fc38453802a9e7259b0bfc..6ff5e455ffbd9820c66a66a0b06cf7b5159cca02 100644
+index 247ef0e9cb38b7eca0f3c7e614b95cf77c1a4966..0a2c4e63ca06282af560e951183827c06b022f0d 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
 @@ -6860,6 +6860,14 @@ cache is answered compile-required on both.

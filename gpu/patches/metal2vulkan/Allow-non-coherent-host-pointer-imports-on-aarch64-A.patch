@@ -4,9 +4,10 @@ Date: Fri, 11 Dec 2026 15:07:28 +0000
 Subject: [PATCH] Allow non-coherent host-pointer imports on aarch64 Android
  Mali via Coherence
 
-On ARM Mali Vulkan drivers (e.g., Mali-G715 v1.r54p3 on Pixel 9a),
-vkGetMemoryHostPointerPropertiesEXT only offers the non-coherent
-DEVICE_LOCAL | HOST_VISIBLE | HOST_CACHED memory type for cross-process
+On aarch64 Android Vulkan drivers (e.g., ARM Mali-G715 v1.r54p3 on Pixel 9a,
+PanVK on non-snooping Mali, and Samsung Xclipse 940),
+vkGetMemoryHostPointerPropertiesEXT may only offer non-coherent
+DEVICE_LOCAL | HOST_VISIBLE | HOST_CACHED memory types for cross-process
 memfd mappings. Requiring HOST_COHERENT refused 100% of region imports,
 forcing reims-vgpu's CPU-copied fallback (3x memory footprint plus
 multi-gigabyte per-commit CPU memcmp/memcpy stalls).
@@ -15,7 +16,6 @@ Gate non-coherent host-pointer imports strictly on:
 - aarch64 Android (ARMv8/v9 PIPT data caches, DDI 0487 D4.4, where
   cache maintenance to Point of Coherency covers every virtual alias of
   the same physical page, including a separate process's memfd mapping),
-- ARM's proprietary Mali driver (VK_DRIVER_ID_ARM_PROPRIETARY),
 - active Shared Coherence tracking (core.coherence.is_some()), and
 - vkMapMemory mapping the imported VkDeviceMemory in-place at the exact
   caller pointer (undoing and refusing with Limit::ImportType if a
@@ -26,11 +26,11 @@ Keep::Restore homing flushes/settles, unmap before vkFreeMemory, and
 expose Block::is_non_coherent_import() so consumers can declare escaped
 GPU-address-only imports via use_heap.
 
-All other platforms and drivers keep the existing HOST_COHERENT-only
-requirement unchanged. Add host unit tests, bidirectional cross-process
-memfd device test, use_heap coherence device test, and update
-host_in_place tests for unified-memory drivers whose external image
-query declines linear HOST_ALLOCATION_EXT images.
+All other platforms keep the existing HOST_COHERENT-only requirement
+unchanged. Add host unit tests, bidirectional cross-process memfd device
+test, use_heap coherence device test, and update host_in_place tests for
+unified-memory drivers whose external image query declines linear
+HOST_ALLOCATION_EXT images.
 
 Upstream-Status: Pending
 Signed-off-by: Martin Donadieu <martindonadieu@gmail.com>
@@ -40,7 +40,7 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  crates/metal2vulkan-runtime/src/block.rs      |  16 +
  crates/metal2vulkan-runtime/src/buffer.rs     |  12 +-
  crates/metal2vulkan-runtime/src/coherence.rs  |  27 +-
- crates/metal2vulkan-runtime/src/device.rs     |  17 +-
+ crates/metal2vulkan-runtime/src/device.rs     |  16 +-
  crates/metal2vulkan-runtime/src/import.rs     |  98 ++++-
  crates/metal2vulkan-runtime/src/memory.rs     |  46 +++
  .../src/tests/coherence.rs                    |  32 +-
@@ -48,10 +48,10 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  .../metal2vulkan-runtime/src/tests/import.rs  | 391 +++++++++++++++++-
  .../metal2vulkan-runtime/src/tests/labels.rs  |   2 +
  crates/metal2vulkan-runtime/src/texture.rs    |  13 +
- 12 files changed, 699 insertions(+), 87 deletions(-)
+ 12 files changed, 698 insertions(+), 87 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 0626347f87ca544f2d44b0fb757b41d30ce576d4..6465c170e93120887422adca7d5cf8ba6593c345 100644
+index 0626347f87ca544f2d44b0fb757b41d30ce576d4..8f3b46ebbf80d1efae2be52a7d0c160f49fa3fdd 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
 @@ -821,8 +821,8 @@ until it retires, and where the Shared type is not host-coherent its submissions
@@ -93,9 +93,9 @@ index 0626347f87ca544f2d44b0fb757b41d30ce576d4..6465c170e93120887422adca7d5cf8ba
 -  is the pointer. The pages are pinnable host memory: anonymous memory, or a mapping of a file (a
 -  memfd's among them). Pages the consumer maps through a dma-buf's fd go through `import_dma_buf`
 +  host-visible and host-coherent and that the buffer's requirements list. If none qualifies,
-+  the proprietary ARM driver on aarch64 Android with Shared coherence tracking can use a
-+  host-visible type, preferring host-cached memory. The runtime accepts that fallback only
-+  when `vkMapMemory` returns the original pointer. The block's `contents` is the pointer.
++  any driver on aarch64 Android with Shared coherence tracking can use a host-visible type,
++  preferring host-cached memory. The runtime accepts that fallback only when `vkMapMemory`
++  returns the original pointer. The block's `contents` is the pointer.
 +  The pages must be pinnable anonymous memory or a file mapping, including a memfd mapping.
 +  Pages the consumer maps through a dma-buf's fd go through `import_dma_buf`
    instead. On NVIDIA's Linux driver (620.70.06, an RTX 3090), a pointer into a mapping of a
@@ -222,7 +222,7 @@ index 89564c133a1306fc4374da12deb6aed5d71c4074..f5e2f878d46a57351402d399c655838c
          }
          let base = memory.base();
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index b496fd0ae903866fc1709e91e210e8c18c99cbf3..56c794251f1791739ac8367fc3df807ff233f6bb 100644
+index b496fd0ae903866fc1709e91e210e8c18c99cbf3..015907842a7d410ba3863d02fd22902dd1c84376 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -1085,6 +1085,7 @@ impl Device {
@@ -251,23 +251,22 @@ index b496fd0ae903866fc1709e91e210e8c18c99cbf3..56c794251f1791739ac8367fc3df807f
          // SAFETY: as above.
          let exports = unsafe { Exports::new(vk_instance, raw, &device, &capabilities.extensions) };
          let fault = (capabilities
-@@ -1169,6 +1173,15 @@ impl Device {
+@@ -1169,6 +1173,14 @@ impl Device {
              max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
              max_vertex_stride: limits.max_vertex_input_binding_stride,
          };
-+        // On aarch64 Android with ARM's proprietary Mali driver, data caches are architecturally
-+        // PIPT (ARMv8-A/v9-A DDI 0487, D4.4) so cache maintenance to Point of Coherency covers
-+        // all virtual aliases of the same physical page (including cross-process memfd mappings),
-+        // and vkMapMemory maps HOST_ALLOCATION_EXT imports in-place at the caller's pointer
-+        // (verified dynamically in `memory::import`). Keep HOST_COHERENT-only everywhere else.
++        // On aarch64 Android, data caches are architecturally PIPT (ARMv8-A/v9-A DDI 0487, D4.4)
++        // so cache maintenance to Point of Coherency covers all virtual aliases of the same
++        // physical page (including cross-process memfd mappings), and vkMapMemory maps
++        // HOST_ALLOCATION_EXT imports in-place at the caller's pointer (verified dynamically in
++        // `memory::import`, which unmaps and returns `Limit::ImportType` on bounce mappings).
++        // Keep HOST_COHERENT-only on other platforms.
 +        imports.non_coherent_host_import =
-+            cfg!(all(target_os = "android", target_arch = "aarch64"))
-+                && coherence.is_some()
-+                && vulkan12.driver_id == vk::DriverId::ARM_PROPRIETARY;
++            cfg!(all(target_os = "android", target_arch = "aarch64")) && coherence.is_some();
          let resolve_modes = ResolveModes {
              depth: vulkan12.supported_depth_resolve_modes,
              stencil: vulkan12.supported_stencil_resolve_modes,
-@@ -1203,7 +1216,7 @@ impl Device {
+@@ -1203,7 +1215,7 @@ impl Device {
              consumer_features,
              queue,
              memory_types,
@@ -277,7 +276,7 @@ index b496fd0ae903866fc1709e91e210e8c18c99cbf3..56c794251f1791739ac8367fc3df807f
              unified_memory,
              adreno_two_subpasses: vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY,
 diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
-index 0c2e08db8a27e335891c9326878a2cc6627ef42d..ca411ff601705ba287c67f9af44d9ed5e8d3df0d 100644
+index 0c2e08db8a27e335891c9326878a2cc6627ef42d..2ef300ed217c238b0c6be59ce89bcb55e00e751b 100644
 --- a/crates/metal2vulkan-runtime/src/import.rs
 +++ b/crates/metal2vulkan-runtime/src/import.rs
 @@ -25,11 +25,12 @@
@@ -292,8 +291,8 @@ index 0c2e08db8a27e335891c9326878a2cc6627ef42d..ca411ff601705ba287c67f9af44d9ed5
 -//! host-coherent, on every device.
 +//! such a dma-buf with no cache coherency, and its pointer import (userptr) snoops.
 +//! [`Device::import_host_memory`] prefers a host-visible, host-coherent type. Its fallback on
-+//! aarch64 Android with ARM's proprietary driver requires a mapping at the original address
-+//! and active Shared coherence tracking.
++//! aarch64 Android requires a mapping at the original address and active Shared coherence
++//! tracking.
  
  use crate::block::Block;
  #[cfg(unix)]
@@ -307,7 +306,7 @@ index 0c2e08db8a27e335891c9326878a2cc6627ef42d..ca411ff601705ba287c67f9af44d9ed5
 +    pub(crate) host_cached: u32,
 +    /// Whether host-pointer imports may fall back to a non-coherent `HOST_VISIBLE` type mapped
 +    /// in-place via `vkMapMemory` and maintained by `Coherence` (gated in `device.rs` to
-+    /// aarch64 Android PIPT caches + ARM proprietary Mali driver with active Shared coherence).
++    /// aarch64 Android PIPT caches with active Shared coherence).
 +    pub(crate) non_coherent_host_import: bool,
      /// What the dma-buf rule reads of the device's memory types ([`dma_buf_type`]).
      #[cfg(unix)]
@@ -411,8 +410,8 @@ index 0c2e08db8a27e335891c9326878a2cc6627ef42d..ca411ff601705ba287c67f9af44d9ed5
 -    /// that the buffer's memory requirements list, and returns the block with the index of that
 -    /// type. Every refusal comes before any allocation is attempted, with nothing imported. A
 +    /// that the buffer's memory requirements list. When none is host-coherent and
-+    /// `non_coherent_host_import` is enabled (aarch64 Android PIPT caches + ARM proprietary Mali
-+    /// driver with active Shared `Coherence`), it falls back to the first host-visible type
++    /// `non_coherent_host_import` is enabled (aarch64 Android PIPT caches with active Shared
++    /// `Coherence`), it falls back to the first host-visible type
 +    /// (preferring host-cached), maps the imported `VkDeviceMemory` whole via `vkMapMemory`, and
 +    /// verifies the returned mapping pointer matches `pointer` in-place before accepting the
 +    /// import. Returns the block with the index of that type. Every refusal comes before any

@@ -43,7 +43,7 @@ Signed-off-by: google-labs-stitch[bot] <315546542+google-labs-stitch[bot]@users.
  8 files changed, 650 insertions(+), 135 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 2a888995c30df1e037fd5a29fac74f160f3a16ac..59712be3e59f59f958fc38453802a9e7259b0bfc 100644
+index f0bf674b65e3d1dc9b2de618ba193a445f0a9866..247ef0e9cb38b7eca0f3c7e614b95cf77c1a4966 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
 @@ -7742,13 +7742,14 @@ cache is answered compile-required on both.
