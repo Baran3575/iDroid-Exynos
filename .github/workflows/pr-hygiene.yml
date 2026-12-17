@@ -4,7 +4,7 @@
 # translations, shell scripts, and patch-only changes) without waiting on NDK or firmware builds.
 #
 # Checks scripts/check-pr-hygiene.py:
-#   - DCO sign-off (Signed-off-by:) on every commit in the PR, including merge commits;
+#   - DCO sign-off (Signed-off-by:) on every first-parent commit in the PR, including merge commits;
 #   - SPDX-License-Identifier headers and license zones on newly added source/script/app XML files
 #     and newly added source files inside added or modified gpu/patches/**/*.patch files;
 #   - series manifest integrity, unnumbered <slug>.patch filenames, and Upstream-Status: trailers
