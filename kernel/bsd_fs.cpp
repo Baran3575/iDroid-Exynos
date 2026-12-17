@@ -1199,12 +1199,13 @@ Sys named_sem_open(const char* nm, int oflag, uint32_t value) {
   if (fd < 0 && (lf & O_CREAT)) {
     static std::atomic<uint64_t> g_sem_tmp_seq{0};
     char tmp[path::kMax + 64];
-    for (int attempt = 0; attempt < 16; ++attempt) {
+    for (int attempt = 0; attempt < 256; ++attempt) {
       snprintf(tmp, sizeof tmp, "%s.%d.%llu", hp, static_cast<int>(getpid()),
                static_cast<unsigned long long>(g_sem_tmp_seq.fetch_add(1, std::memory_order_relaxed)));
       fd = open(tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
       if (fd >= 0 || errno != EEXIST) break;
     }
+    if (fd < 0 && errno == EEXIST) errno = EIO;
     if (fd >= 0) {
       bool ok = pwrite(fd, &value, 4, 0) == 4 && ftruncate(fd, 4096) == 0;
       int err = ok ? 0 : errno;
