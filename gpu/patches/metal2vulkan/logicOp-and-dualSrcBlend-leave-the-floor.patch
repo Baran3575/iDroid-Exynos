@@ -34,7 +34,7 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  8 files changed, 131 insertions(+), 60 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 5650a2bd02fa8a179f8a2a3e832950096f4bedfe..733d03f5821f1cf9d8957a939256c3ada6b029ec 100644
+index 0a942750047356bc854609d3c34b0e72e4ea2515..ed73af596f225ffa179d10da0305710b88ba8ef0 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
 @@ -8378,7 +8378,6 @@ Presenting runs on the runtime's own device; nothing is exported or imported.

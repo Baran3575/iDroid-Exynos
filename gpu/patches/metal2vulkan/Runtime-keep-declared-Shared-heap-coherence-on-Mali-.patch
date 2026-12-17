@@ -46,7 +46,7 @@ index ad2fbf54acbd78872a385fb8d7b3bc22df233057..1173c807923a580e2e96a9e8fd4a81a9
      }
  
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 99e45e1b0278b3dbd1402cc3cdbbdeecf3b9e5d1..5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30 100644
+index 01ea21fe748e1f861fb3e89359f1fb89747c5de0..0ca43d7aa9c343060edb947f097f0cb9fdedf2f5 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -335,6 +335,9 @@ pub(crate) struct Core {
@@ -59,7 +59,7 @@ index 99e45e1b0278b3dbd1402cc3cdbbdeecf3b9e5d1..5bf1cf7286b3b551cc3f3fcaa951b8ee
      /// `VK_EXT_device_fault`'s command, where device creation enabled it (where the device lists
      /// it): a lost device's fault report, read once, at its first loss (`crate::fault`).
      pub(crate) fault: Option<ash::ext::device_fault::Device>,
-@@ -1276,6 +1279,9 @@ impl Device {
+@@ -1270,6 +1273,9 @@ impl Device {
              avoid_optimal_color_afbc: capabilities
                  .driver_bugs
                  .contains(&floor::DriverBug::OptimalColorAfbc),

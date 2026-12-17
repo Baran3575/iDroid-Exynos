@@ -510,10 +510,11 @@ required floor (`robustImageAccess2`, `shaderClipDistance`,
 `shaderTessellationAndGeometryPointSize`, `multiViewport`,
 `vertexPipelineStoresAndAtomics`) and allows `VK_EXT_external_memory_host` pointer imports
 to fall back to non-coherent `HOST_VISIBLE` memory types (preferring `HOST_CACHED`) on
-`aarch64` Android with `VK_DRIVER_ID_ARM_PROPRIETARY` when `Shared` coherence is active
-and `vkMapMemory` maps the imported pages in-place at the caller's pointer (leveraging
-ARMv8/v9 PIPT data caches so `Coherence` flush/invalidate covers cross-process `memfd`
-aliases). Other platforms and drivers keep the `HOST_COHERENT` requirement and copy fallback.
+`aarch64` Android drivers when `Shared` coherence is active and `vkMapMemory` maps the
+imported pages in-place at the caller's pointer (leveraging ARMv8/v9 PIPT data caches so
+`Coherence` flush/invalidate covers cross-process `memfd` aliases). Other platforms, and
+drivers whose `vkMapMemory` returns a bounce mapping, keep the `HOST_COHERENT` requirement
+and copy fallback.
 
 For direct non-coherent imports, `EscapedCopies` needs no CPU copy. A command that
 can read through an address outside its bindings declares the block with
