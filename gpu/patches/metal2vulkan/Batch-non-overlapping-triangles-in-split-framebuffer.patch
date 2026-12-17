@@ -31,14 +31,14 @@ Signed-off-by: google-labs-stitch[bot] <315546542+google-labs-stitch[bot]@users.
  .../metal2vulkan-runtime/src/fetch_batch.rs   | 1189 +++++++++++++++++
  crates/metal2vulkan-runtime/src/lib.rs        |    1 +
  crates/metal2vulkan-runtime/src/render.rs     |   22 +-
- .../src/render_encoder.rs                     |  233 +++-
+ .../src/render_encoder.rs                     |  199 ++-
  .../metal2vulkan-runtime/src/tests/fetch.rs   |  356 +++++
  .../src/tests/indirect.rs                     |    1 +
- 7 files changed, 1790 insertions(+), 32 deletions(-)
+ 7 files changed, 1772 insertions(+), 16 deletions(-)
  create mode 100644 crates/metal2vulkan-runtime/src/fetch_batch.rs
 
 diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
-index 705b21d7afca783495083a96a1adca466523f4ad..dbf7a7b1b279b33468d935c32edebd0bed4143f0 100644
+index a449d58713828c4621936e74268aace2a7996a57..b6749d8793e6da1f4c949fb7c07918821b098716 100644
 --- a/crates/metal2vulkan-runtime/src/counters.rs
 +++ b/crates/metal2vulkan-runtime/src/counters.rs
 @@ -440,6 +440,10 @@ pub(crate) enum Metric {
@@ -88,9 +88,9 @@ index 705b21d7afca783495083a96a1adca466523f4ad..dbf7a7b1b279b33468d935c32edebd0b
              mesh_threadgroups_past_device: a.mesh_threadgroups_past_device.load(Relaxed),
              mesh_draws_launched: a.mesh_draws_launched.load(Relaxed),
              mesh_object_grids_whole: a.mesh_object_grids_whole.load(Relaxed),
-@@ -4934,6 +4946,14 @@ pub struct Metrics {
-     /// nothing yet or its last draw being such a split draw (`crate::render_encoder`). No Metal
-     /// counterpart.
+@@ -4935,6 +4947,14 @@ pub struct Metrics {
+     /// having drawn nothing yet or its last draw being such a split draw
+     /// (`crate::render_encoder`). No Metal counterpart.
      pub fetch_restarts_skipped: u64,
 +    /// Multi-triangle batches emitted by `separate_fetch_triangles` on devices without
 +    /// rasterization order when contiguous triangles are proven non-overlapping
@@ -1299,7 +1299,7 @@ index 0000000000000000000000000000000000000000..41d4fbdff237aece58f4a1bfd33eedb9
 +    resolved
 +}
 diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
-index a1918655d7c01a7b76611aafce7d6e4621eebe7e..f53098f06c06b34cbf51ce4a0c5ab77ace0958e0 100644
+index 6387ecb51d030486e121eab9125f45b3ce6fc4b0..ed30c65f33dade22e4a2d9ab4f3880916c28018b 100644
 --- a/crates/metal2vulkan-runtime/src/lib.rs
 +++ b/crates/metal2vulkan-runtime/src/lib.rs
 @@ -37,6 +37,7 @@ mod extension;
@@ -1311,10 +1311,10 @@ index a1918655d7c01a7b76611aafce7d6e4621eebe7e..f53098f06c06b34cbf51ce4a0c5ab77a
  pub mod floor;
  mod function_table;
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 8b393dda5b01b1c2947543d3e462dc2b33ff300b..113e10d200c147368e0399e279c8ab16bf0cfeb3 100644
+index 3545a110f7c7cb40dc5baef8dd350598597c4ea4..03e959c2b78b9f52ed6c3e1186bb3e3c6107da8c 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -484,6 +484,9 @@ pub(crate) struct Draws {
+@@ -494,6 +494,9 @@ pub(crate) struct Draws {
      /// (`RuntimeFact::StencilBitDraws`): each draw takes the draws of
      /// [`BitDraws`](crate::depth_stencil::BitDraws), each pushing its bit there.
      pub(crate) stencil_bit: Option<u32>,
@@ -1324,10 +1324,10 @@ index 8b393dda5b01b1c2947543d3e462dc2b33ff300b..113e10d200c147368e0399e279c8ab16
  }
  
  /// The state Vulkan 1.3 lets a draw set, which every render `VkPipeline` takes as dynamic.
-@@ -1957,6 +1960,20 @@ fn draws(
-     planes_fetched.dedup();
-     let offsets = (blocks == [None; TABLES])
-         .then(|| Box::new(OffsetLayout::new(&fields, &bindings, &buffers)));
+@@ -1970,6 +1973,20 @@ fn draws(
+     let vertex_writes = translated.writes_unbound_resources
+         || (buffers.iter().chain(&textures))
+             .any(|&(table, _, access)| table != FRAGMENT && access.writes());
 +    let patches = pipeline.graphics.tessellation.is_some();
 +    let selects_viewport = pipeline.graphics.writes_viewport_index;
 +    let position_source = (!mesh && !patches && !selects_viewport)
@@ -1345,10 +1345,10 @@ index 8b393dda5b01b1c2947543d3e462dc2b33ff300b..113e10d200c147368e0399e279c8ab16
      let draws = Draws {
          buffers,
          textures,
-@@ -1988,18 +2005,19 @@ fn draws(
-         offsets,
+@@ -2004,18 +2021,19 @@ fn draws(
          blocks,
          first_instance_zero: divided && !nonzero_first_instance,
+         divided,
 -        patches: pipeline.graphics.tessellation.is_some(),
 +        patches,
          control_point_index_type: (pipeline.graphics.tessellation.as_ref())
@@ -1368,10 +1368,10 @@ index 8b393dda5b01b1c2947543d3e462dc2b33ff300b..113e10d200c147368e0399e279c8ab16
      Ok((draws, (numbered, constexprs)))
  }
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 3cffc9f472cfaee06026901bb32fd93f0ded140f..1691d71a5a3e95dac7651583adbec4b0ba5dfbfc 100644
+index a034ce849bc2c567e2c98f3704011d6cfeae2528..6c73fe0e70c35538b862077e6d51e1fd2dcbb69c 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -635,8 +635,9 @@ enum Bound {
+@@ -638,8 +638,9 @@ enum Bound {
          offset: u64,
          stride: u64,
      },
@@ -1383,7 +1383,7 @@ index 3cffc9f472cfaee06026901bb32fd93f0ded140f..1691d71a5a3e95dac7651583adbec4b0
  }
  
  /// One function's argument tables: their objects borrowed from what the command buffer keeps
-@@ -688,11 +689,33 @@ impl Tables {
+@@ -691,11 +692,33 @@ impl Tables {
      /// The stride buffer slot `slot`'s binding carries, 0 where nothing is bound.
      fn stride(&self, slot: u32) -> u64 {
          match self.buffers.get(slot as usize) {
@@ -1418,7 +1418,7 @@ index 3cffc9f472cfaee06026901bb32fd93f0ded140f..1691d71a5a3e95dac7651583adbec4b0
      /// The texture bound at `slot`, where one is.
      fn texture(&self, slot: u32) -> Option<&Arc<TextureInner>> {
          self.textures.get(slot as usize)?.as_deref()
-@@ -718,7 +741,7 @@ impl Tables {
+@@ -721,7 +744,7 @@ impl Tables {
              Some(Bound::Buffer { buffer, offset, .. }) => {
                  crate::encoder::bounds(buffer.length(), *offset)
              }
@@ -1427,7 +1427,7 @@ index 3cffc9f472cfaee06026901bb32fd93f0ded140f..1691d71a5a3e95dac7651583adbec4b0
              Some(Bound::Empty) | None => [0; 8],
          }
      }
-@@ -2178,7 +2201,13 @@ impl RenderCommandEncoder {
+@@ -2213,7 +2236,13 @@ impl RenderCommandEncoder {
          let slot = slot(index)?;
          let length = crate::encoder::bytes_length(bytes)?;
          let placed = self.building().write_ring_placed(bytes)?;
@@ -1442,7 +1442,7 @@ index 3cffc9f472cfaee06026901bb32fd93f0ded140f..1691d71a5a3e95dac7651583adbec4b0
          self.changed();
          Ok(())
      }
-@@ -3299,6 +3328,94 @@ impl RenderCommandEncoder {
+@@ -3328,6 +3357,94 @@ impl RenderCommandEncoder {
          Ok(())
      }
  
@@ -1537,144 +1537,111 @@ index 3cffc9f472cfaee06026901bb32fd93f0ded140f..1691d71a5a3e95dac7651583adbec4b0
      /// Order a split framebuffer-fetch draw after earlier draws of this rendering instance.
      /// `ordered` clears `drew`, so first mark pending writes stale in case a fetched attachment
      /// uses a shadow.
-@@ -4432,6 +4549,7 @@ impl RenderCommandEncoder {
-             && !draws.writes_memory
-             && draws.stencil_bit.is_none();
-         if split_fetch && separate_fetch_triangles {
-+            let position_source = draws.position_source;
-             match call {
-                 Call::Direct {
-                     vertex_start,
-@@ -4444,17 +4562,42 @@ impl RenderCommandEncoder {
-                     if vertex_count == 3 {
-                         self.draw_one((topology, restart), call, instances, false)?;
-                     } else {
-+                        let mut batches = [(0u32, 0u32); crate::fetch_batch::MAX_BATCH_TRIANGLES as usize];
-+                        let planned = position_source
-+                            .and_then(|source| self.plan_fetch_batches(source, call, &mut batches));
-                         self.order_fetch_split(fetch_split_tail)?;
--                        for offset in (0..vertex_count).step_by(3) {
--                            self.draw_one(
--                                (topology, restart),
--                                Call::Direct {
--                                    vertex_start: vertex_start + offset,
--                                    vertex_count: 3,
--                                },
--                                instances,
--                                false,
--                            )?;
-+                        if let Some(batch_count) = planned {
-+                            for &(tri_start, tri_count) in &batches[..batch_count] {
-+                                self.draw_one(
-+                                    (topology, restart),
-+                                    Call::Direct {
-+                                        vertex_start: vertex_start + tri_start * 3,
-+                                        vertex_count: tri_count * 3,
-+                                    },
-+                                    instances,
-+                                    false,
-+                                )?;
-+                                if tri_count > 1 {
-+                                    let building = self.building();
-+                                    building.count(Metric::FetchBatchedDraws);
-+                                    building.count_by(
-+                                        Metric::FetchTrianglesCoalesced,
-+                                        u64::from(tri_count - 1),
-+                                    );
-+                                }
-+                            }
-+                        } else {
-+                            for offset in (0..vertex_count).step_by(3) {
-+                                self.draw_one(
-+                                    (topology, restart),
-+                                    Call::Direct {
-+                                        vertex_start: vertex_start + offset,
-+                                        vertex_count: 3,
-+                                    },
-+                                    instances,
-+                                    false,
-+                                )?;
-+                            }
-                         }
-                     }
-                     self.fetch_split_tail = true;
-@@ -4468,26 +4611,56 @@ impl RenderCommandEncoder {
-                     if index_count == 3 {
-                         self.draw_one((topology, restart), call, instances, false)?;
-                     } else {
-+                        let mut batches = [(0u32, 0u32); crate::fetch_batch::MAX_BATCH_TRIANGLES as usize];
-+                        let planned = position_source
-+                            .and_then(|source| self.plan_fetch_batches(source, call, &mut batches));
-                         self.order_fetch_split(fetch_split_tail)?;
-                         let size = match indices.index_type {
-                             IndexType::UInt16 => 2,
-                             IndexType::UInt32 => 4,
-                         };
--                        for offset in (0..index_count).step_by(3) {
--                            let indices = IndexBuffer {
--                                offset: indices.offset + u64::from(offset) * size,
--                                ..indices
--                            };
--                            self.draw_one(
--                                (topology, restart),
--                                Call::Indexed {
--                                    index_count: 3,
--                                    indices,
--                                    base_vertex,
--                                },
--                                instances,
--                                false,
--                            )?;
-+                        if let Some(batch_count) = planned {
-+                            for &(tri_start, tri_count) in &batches[..batch_count] {
-+                                let indices = IndexBuffer {
+@@ -4576,28 +4693,36 @@ impl RenderCommandEncoder {
+         }
+         .filter(|&vertices| vertices > 3 && vertices.is_multiple_of(3))
+         .map(|vertices| vertices / 3);
++        let position_source = draws.position_source;
+         if let Some([count, base]) = instances.filter(|_| split_instances || triangles.is_some()) {
++            let mut batches = [(0u32, 0u32); crate::fetch_batch::MAX_BATCH_TRIANGLES as usize];
++            let planned = if triangles.is_some() && !split_instances {
++                position_source
++                    .and_then(|source| self.plan_fetch_batches(source, call, &mut batches))
++            } else {
++                None
++            };
+             self.order_fetch_split(fetch_split_tail || self.fetch_tail)?;
+-            for instance in 0..count {
+-                for triangle in 0..triangles.unwrap_or(1) {
++            if let Some(batch_count) = planned {
++                for &(tri_start, tri_count) in &batches[..batch_count] {
+                     let piece = match call {
+-                        Call::Direct { vertex_start, .. } if triangles.is_some() => Call::Direct {
+-                            vertex_start: vertex_start + 3 * triangle,
+-                            vertex_count: 3,
++                        Call::Direct { vertex_start, .. } => Call::Direct {
++                            vertex_start: vertex_start + tri_start * 3,
++                            vertex_count: tri_count * 3,
+                         },
+                         Call::Indexed {
+                             indices,
+                             base_vertex,
+                             ..
+-                        } if triangles.is_some() => {
++                        } => {
+                             let size = match indices.index_type {
+                                 IndexType::UInt16 => 2,
+                                 IndexType::UInt32 => 4,
+                             };
+                             Call::Indexed {
+-                                index_count: 3,
++                                index_count: tri_count * 3,
+                                 indices: IndexBuffer {
+-                                    offset: indices.offset + u64::from(3 * triangle) * size,
 +                                    offset: indices.offset + u64::from(tri_start * 3) * size,
-+                                    ..indices
-+                                };
-+                                self.draw_one(
-+                                    (topology, restart),
-+                                    Call::Indexed {
-+                                        index_count: tri_count * 3,
-+                                        indices,
-+                                        base_vertex,
-+                                    },
-+                                    instances,
-+                                    false,
-+                                )?;
-+                                if tri_count > 1 {
-+                                    let building = self.building();
-+                                    building.count(Metric::FetchBatchedDraws);
-+                                    building.count_by(
-+                                        Metric::FetchTrianglesCoalesced,
-+                                        u64::from(tri_count - 1),
-+                                    );
+                                     ..indices
+                                 },
+                                 base_vertex,
+@@ -4605,7 +4730,53 @@ impl RenderCommandEncoder {
+                         }
+                         whole => whole,
+                     };
+-                    self.draw_one((topology, restart), piece, Some([1, base + instance]), false)?;
++                    self.draw_one((topology, restart), piece, Some([1, base]), false)?;
++                    if tri_count > 1 {
++                        let building = self.building();
++                        building.count(Metric::FetchBatchedDraws);
++                        building.count_by(
++                            Metric::FetchTrianglesCoalesced,
++                            u64::from(tri_count - 1),
++                        );
++                    }
++                }
++            } else {
++                for instance in 0..count {
++                    for triangle in 0..triangles.unwrap_or(1) {
++                        let piece = match call {
++                            Call::Direct { vertex_start, .. } if triangles.is_some() => {
++                                Call::Direct {
++                                    vertex_start: vertex_start + 3 * triangle,
++                                    vertex_count: 3,
 +                                }
 +                            }
-+                        } else {
-+                            for offset in (0..index_count).step_by(3) {
-+                                let indices = IndexBuffer {
-+                                    offset: indices.offset + u64::from(offset) * size,
-+                                    ..indices
++                            Call::Indexed {
++                                indices,
++                                base_vertex,
++                                ..
++                            } if triangles.is_some() => {
++                                let size = match indices.index_type {
++                                    IndexType::UInt16 => 2,
++                                    IndexType::UInt32 => 4,
 +                                };
-+                                self.draw_one(
-+                                    (topology, restart),
-+                                    Call::Indexed {
-+                                        index_count: 3,
-+                                        indices,
-+                                        base_vertex,
++                                Call::Indexed {
++                                    index_count: 3,
++                                    indices: IndexBuffer {
++                                        offset: indices.offset + u64::from(3 * triangle) * size,
++                                        ..indices
 +                                    },
-+                                    instances,
-+                                    false,
-+                                )?;
++                                    base_vertex,
++                                }
 +                            }
-                         }
-                     }
-                     self.fetch_split_tail = true;
++                            whole => whole,
++                        };
++                        self.draw_one(
++                            (topology, restart),
++                            piece,
++                            Some([1, base + instance]),
++                            false,
++                        )?;
++                    }
+                 }
+             }
+             // The in-pass barrier orders an instance drawn whole as it orders a triangle, so a
 diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
-index 6847d673025d420cdd7b626e3f79f8cc66a5bd9a..a638b61a0ab5edd2b6f693e87fd5e6caf891db12 100644
+index eb9086714ed40919272659f4a40bb8910668e2c3..35c545ee53cf4ff788e6c8f5d1b7423b15c4c15e 100644
 --- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
-@@ -1796,6 +1796,96 @@ define <{ <4 x i32>, <4 x i32> }> @fetch_mixed(<4 x i32> %in_place, <4 x i32> %s
+@@ -2134,6 +2134,96 @@ define <{ <4 x i32>, <4 x i32> }> @fetch_mixed(<4 x i32> %in_place, <4 x i32> %s
              );
          });
      }
@@ -1771,7 +1738,7 @@ index 6847d673025d420cdd7b626e3f79f8cc66a5bd9a..a638b61a0ab5edd2b6f693e87fd5e6ca
  }
  
  #[test]
-@@ -1828,3 +1918,269 @@ fn fetch_split_restarts_gated_to_qualcomm_or_override() {
+@@ -2166,3 +2256,269 @@ fn fetch_split_restarts_gated_to_qualcomm_or_override() {
          Some(OsStr::new("0"))
      ));
  }
@@ -2042,10 +2009,10 @@ index 6847d673025d420cdd7b626e3f79f8cc66a5bd9a..a638b61a0ab5edd2b6f693e87fd5e6ca
 +    );
 +}
 diff --git a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
-index e932be642cf9d29851262a96387953a587eaf1fd..1cb562e98839bdd56a205824341341da5f130e75 100644
+index 10f2ea51121ee2ed44d194b6eb9e1bfaa60e2aa6..53722dd64d44d59a9e8c77926db003ec87007b16 100644
 --- a/crates/metal2vulkan-runtime/src/tests/indirect.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/indirect.rs
-@@ -130,6 +130,7 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
+@@ -133,6 +133,7 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
          reads_primitive_id: false,
          reads_draw_bases: false,
          stencil_bit: None,

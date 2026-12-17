@@ -178,6 +178,21 @@ class PrHygieneTest(unittest.TestCase):
         self.git("commit", "--amend", "-s", "--no-edit")
         self.assert_ok("--base", self.base, "--head", "HEAD")
 
+    def test_dco_ignores_unsigned_second_parent_commits_when_merge_signed(self):
+        self.git("checkout", "-q", "-b", "upstream-sync", self.base)
+        self.write("kernel/upstream.cpp", "// SPDX-License-Identifier: GPL-3.0-or-later\nint u;\n")
+        self.commit("unsigned upstream commit", signoff=False)
+
+        self.git("checkout", "-q", "main")
+        self.git("merge", "--no-ff", "-m", "Merge upstream-sync", "upstream-sync")
+        # Unsigned merge commit itself must still fail.
+        self.assert_fails("--base", self.base, contains="Merge upstream-sync")
+
+        # Signing the merge commit passes even though the second-parent commit lacks DCO.
+        self.git("commit", "--amend", "-s", "--no-edit")
+        out = self.assert_ok("--base", self.base, "--head", "HEAD")
+        self.assertIn("DCO: ok (1 commit(s)", out)
+
     def test_github_pr_synthetic_merge_head_pattern(self):
         # Simulate main advancing after PR branched, and GitHub creating an unsigned merge commit.
         self.git("checkout", "-q", "-b", "pr-branch", self.base)
