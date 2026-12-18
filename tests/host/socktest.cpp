@@ -2378,16 +2378,25 @@ int main() {
             int* lfds = P<int>(kData);
             int live = lfds[0], peer = lfds[1];
             std::atomic<bool> start{false};
-            std::atomic<bool> stop{false};
+            std::atomic<bool> checked_before{false};
+            std::atomic<bool> invalidated{false};
+            std::atomic<bool> checked_after{false};
             std::thread reader([&]() {
-              while (!start.load(std::memory_order_acquire)) {}
-              while (!stop.load(std::memory_order_acquire)) {
+              while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+              if (!trap::local_dgram(live)) saw_false.store(true, std::memory_order_relaxed);
+              checked_before.store(true, std::memory_order_release);
+              while (!invalidated.load(std::memory_order_acquire)) {
                 if (!trap::local_dgram(live)) saw_false.store(true, std::memory_order_relaxed);
+                std::this_thread::yield();
               }
+              if (!trap::local_dgram(live)) saw_false.store(true, std::memory_order_relaxed);
+              checked_after.store(true, std::memory_order_release);
             });
             start.store(true, std::memory_order_release);
+            while (!checked_before.load(std::memory_order_acquire)) std::this_thread::yield();
             trap::net_fd_closed(live);
-            stop.store(true, std::memory_order_release);
+            invalidated.store(true, std::memory_order_release);
+            while (!checked_after.load(std::memory_order_acquire)) std::this_thread::yield();
             reader.join();
             close(live);
             trap::net_fd_closed(peer);
