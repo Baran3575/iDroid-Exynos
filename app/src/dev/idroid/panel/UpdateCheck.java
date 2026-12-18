@@ -483,12 +483,7 @@ final class UpdateCheck {
     static String notes(String body, boolean chinese) {
         body = body.replace("\r\n", "\n");
         String[] halves = body.split("\n---+\n");
-        String part = halves[0];
-        if (halves.length > 1) {
-            for (String h : halves) {
-                if (hasHan(h) == chinese) { part = h; break; }
-            }
-        }
+        String part = UpdateFeed.pickHalf(halves, chinese);
         StringBuilder out = new StringBuilder();
         for (String line : part.split("\n")) {
             String l = line.trim();
@@ -505,11 +500,6 @@ final class UpdateCheck {
         return out.toString().trim();
     }
 
-    private static boolean hasHan(String s) {
-        for (int i = 0; i < s.length(); i++)
-            if (Character.UnicodeScript.of(s.charAt(i)) == Character.UnicodeScript.HAN) return true;
-        return false;
-    }
 
     /**
      * Versions compared by their numbers: "0.10" after "0.9", "1.0" the same as "1". What follows

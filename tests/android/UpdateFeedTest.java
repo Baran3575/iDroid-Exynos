@@ -40,6 +40,11 @@ public class UpdateFeedTest {
             throw new AssertionError(UpdateFeed.notes(beta.html, false));
         if (!UpdateFeed.notes(beta.html, true).equals("由 main 的 b8ea481 构建，未经测试。\n• #2559 gpu: blurs\n• 第二个条目"))
             throw new AssertionError(UpdateFeed.notes(beta.html, true));
+        // An English half that names a Chinese app still selects the Chinese half for Chinese.
+        String[] mixed = {"<p>English mentions 星布谷地</p>", "<p>中文说明</p>"};
+        if (!UpdateFeed.pickHalf(mixed, true).equals(mixed[1])
+                || !UpdateFeed.pickHalf(mixed, false).equals(mixed[0]))
+            throw new AssertionError("mixed-language halves");
         // With no rule in them, both languages have the same; a tag written as words stays words.
         String once = "Only English & <b>bold</b>.\n• One\n• Two";
         if (!UpdateFeed.notes(release.html, false).equals(once) || !UpdateFeed.notes(release.html, true).equals(once))
