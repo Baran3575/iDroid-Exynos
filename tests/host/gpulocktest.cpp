@@ -28,6 +28,7 @@
 
 #include "../../kernel/gpu.h"
 #include "../../kernel/gpu_link.h"
+#include "../../kernel/threads.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/vm.h"
 
@@ -77,7 +78,10 @@ void Lock::unlock() { s_.store(0, std::memory_order_release); }
 void wake_all(std::atomic<uint32_t>* word) { word->fetch_add(1, std::memory_order_release); }
 void futex_wake_one(std::atomic<uint32_t>*) {}
 void futex_wake_all(std::atomic<uint32_t>*) {}
-bool wait(std::atomic<uint32_t>*, uint32_t, int64_t, bool*) { return true; }
+bool wait(std::atomic<uint32_t>* word, uint32_t expected, int64_t, bool*) {
+  if (word && word->load(std::memory_order_acquire) == expected) usleep(1000);
+  return true;
+}
 void quiesce_others() {}
 void reset_after_fork() {}
 QuiesceGuard::QuiesceGuard() {}
@@ -256,6 +260,78 @@ int main() {
   check(call_result == static_cast<int32_t>(0xE00002D8) /* NotReady */ ||
             call_result == static_cast<int32_t>(0xE00002CD) /* NotOpen */,
         "the call reports the closed client");
+
+  // kRgfxSelWaitCompletions (0x107) must release constrained workqueue concurrency while waiting.
+  {
+    gpu::use_host("");
+    const char* tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+    char rec_path[256];
+    snprintf(rec_path, sizeof rec_path, "%s/gpulocktest-rec-XXXXXX", tmp);
+    int rfd = mkstemp(rec_path);
+    check(rfd >= 0, "create temp IGDV record file");
+    if (rfd >= 0) {
+      Record r{};
+      r.magic = 0x56444749;  // IGDV
+      r.wire_version = 3;
+      r.region_size = 4ull << 20;
+      r.device_info_size = 0x460;
+      std::vector<uint8_t> rec_bytes(sizeof r + r.device_info_size, 0);
+      memcpy(rec_bytes.data(), &r, sizeof r);
+      uint32_t version = 3, rows = 64;
+      memcpy(rec_bytes.data() + sizeof r, &version, sizeof version);
+      memcpy(rec_bytes.data() + sizeof r + 0x454, &rows, sizeof rows);
+      (void)write(rfd, rec_bytes.data(), rec_bytes.size());
+      close(rfd);
+      check(gpu::use_record(rec_path), "use_record adopts temp record");
+      unlink(rec_path);
+    }
+    check(gpu::open(gpu::kBundleClient) == 0, "reopen client for BlockingGuard wait check");
+    {
+      std::vector<uint64_t> open_out(5, 0);
+      std::vector<uint8_t> open_struct;
+      int32_t open_res = gpu::method(gpu::kBundleClient, 0x100 /* OpenContext */, {}, "", 0,
+                                     open_out, open_struct);
+      check(open_res == 0, "OpenContext succeeds for BlockingGuard wait check");
+    }
+    static std::atomic<int> guard_enters{0};
+    static std::atomic<int> guard_leaves{0};
+    guard_enters.store(0, std::memory_order_relaxed);
+    guard_leaves.store(0, std::memory_order_relaxed);
+    auto* prev_enter = idroid::threads::g_blocking_enter;
+    auto* prev_leave = idroid::threads::g_blocking_leave;
+    idroid::threads::g_blocking_enter = [](bool* active) {
+      guard_enters.fetch_add(1, std::memory_order_release);
+      *active = true;
+    };
+    idroid::threads::g_blocking_leave = [](bool active) {
+      if (active) guard_leaves.fetch_add(1, std::memory_order_release);
+    };
+
+    int32_t wait_res = 0;
+    std::thread waiter([&] {
+      idroid::threads::t_constrained_worker = true;
+      std::vector<uint64_t> out(1, 0);
+      std::vector<uint8_t> struct_out;
+      const uint64_t in[] = {0};
+      wait_res = gpu::method(gpu::kBundleClient, 0x107 /* WaitCompletions */, in, "", 0, out, struct_out);
+      idroid::threads::t_constrained_worker = false;
+    });
+
+    const int64_t wstart = now_ms();
+    while (guard_enters.load(std::memory_order_acquire) == 0 && now_ms() - wstart < 1500) usleep(1000);
+    check(guard_enters.load(std::memory_order_acquire) == 1,
+          "WaitCompletions enters BlockingGuard on constrained worker");
+    gpu::close(gpu::kBundleClient);
+    waiter.join();
+    check(wait_res == static_cast<int32_t>(0xE00002CD) /* NotOpen */ &&
+              guard_leaves.load(std::memory_order_acquire) == 1,
+          "WaitCompletions leaves BlockingGuard when client closes");
+
+    idroid::threads::g_blocking_enter = prev_enter;
+    idroid::threads::g_blocking_leave = prev_leave;
+  }
+
   host.stop.store(true, std::memory_order_release);
   host.thread.join();
   for (auto& worker : host.workers) worker.join();

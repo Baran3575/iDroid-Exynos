@@ -27,6 +27,7 @@
 #include "memobj.h"
 #include "path.h"
 #include "shm.h"
+#include "threads.h"
 #include "vm.h"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -938,7 +939,10 @@ int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
         if (g_slot < 0) return kIOReturnNotOpen;
         closes = g_closes.load();
       }
-      while (g_closes.load() == closes) shm::wait(&g_closes, closes, -1);
+      {
+        threads::BlockingGuard bg;
+        while (g_closes.load() == closes) shm::wait(&g_closes, closes, -1);
+      }
       return kIOReturnNotOpen;
     }
     default:
