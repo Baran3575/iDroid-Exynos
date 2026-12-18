@@ -1770,7 +1770,10 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         return MACH_RCV_TIMED_OUT;
       }
     }
-    shm::wait(&waitp_ptr->seq, seq, left);
+    {
+      threads::BlockingGuard bg;
+      shm::wait(&waitp_ptr->seq, seq, left);
+    }
     waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
   }
 }
@@ -2516,7 +2519,10 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns, std::optional<uint32_
       seq = p->seq.load(std::memory_order_relaxed);
       p->waiters.fetch_add(1, std::memory_order_relaxed);
     }
-    shm::wait(&p->seq, seq, left, &interrupted);
+    {
+      threads::BlockingGuard bg;
+      shm::wait(&p->seq, seq, left, &interrupted);
+    }
     p->waiters.fetch_sub(1, std::memory_order_relaxed);
     // A signal (a POSIX one) ends the wait, as it does XNU's abortable one: the caller gets
     // KERN_ABORTED (EINTR) rather than sleeping out the timeout. Only where the semaphore had
@@ -2651,7 +2657,10 @@ uint64_t eventlink_wait(uint32_t name, uint64_t* count, bool signal, int64_t tim
       seq = p->seq.load(std::memory_order_relaxed);
       p->waiters.fetch_add(1, std::memory_order_relaxed);
     }
-    shm::wait(&p->seq, seq, left);
+    {
+      threads::BlockingGuard bg;
+      shm::wait(&p->seq, seq, left);
+    }
     p->waiters.fetch_sub(1, std::memory_order_relaxed);
   }
 }

@@ -29,6 +29,7 @@
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
+#include "../../kernel/threads.h"
 #include "../../kernel/vm.h"
 
 // Used only by the isolated stale-ticket child, before any helper can run.
@@ -3037,6 +3038,56 @@ int main(int argc, char** argv) {
     }
     for (uint32_t n : sets) ipc::port_destroy(me, n);
     ipc::task_destroy(child, cpid);
+  }
+
+  // BlockingGuard: mach_msg receive and semaphore_wait release constrained worker concurrency.
+  {
+    static int guard_enters = 0;
+    static int guard_leaves = 0;
+    guard_enters = 0;
+    guard_leaves = 0;
+    auto* prev_enter = idroid::threads::g_blocking_enter;
+    auto* prev_leave = idroid::threads::g_blocking_leave;
+    bool prev_worker = idroid::threads::t_constrained_worker;
+    idroid::threads::g_blocking_enter = [](bool* active) {
+      ++guard_enters;
+      *active = true;
+    };
+    idroid::threads::g_blocking_leave = [](bool active) {
+      if (active) ++guard_leaves;
+    };
+    idroid::threads::t_constrained_worker = true;
+
+    uint32_t sem = ipc::semaphore_create(0);
+    check(sem != 0, "blocking guard: semaphore_create");
+    check(ipc::semaphore_wait(sem, 1000000) == 49 /*KERN_OPERATION_TIMED_OUT*/,
+          "blocking guard: semaphore_wait times out");
+    check(guard_enters >= 1 && guard_enters == guard_leaves,
+          "blocking guard: semaphore_wait enters and leaves BlockingGuard");
+    ipc::semaphore_destroy(sem);
+
+    guard_enters = 0;
+    guard_leaves = 0;
+    int kr = 0;
+    uint32_t rport = ipc::port_allocate(1, &kr);
+    check(kr == 0 && rport != 0, "blocking guard: port_allocate");
+    uint8_t rcv[64] = {};
+    trap::Ctx ctx{};
+    ipc::MsgArgs ma{};
+    ma.options = 2u | 0x100u;  // MACH_RCV_MSG | MACH_RCV_TIMEOUT
+    ma.buf = reinterpret_cast<uint64_t>(rcv);
+    ma.rcv_size = sizeof rcv;
+    ma.rcv_name = rport;
+    ma.timeout_ms = 1;
+    uint64_t mr = ipc::mach_msg(ctx, ma);
+    check(mr == ipc::MACH_RCV_TIMED_OUT, "blocking guard: mach_msg receive times out");
+    check(guard_enters >= 1 && guard_enters == guard_leaves,
+          "blocking guard: mach_msg receive enters and leaves BlockingGuard");
+    ipc::port_destroy(ipc::current_task(), rport);
+
+    idroid::threads::t_constrained_worker = prev_worker;
+    idroid::threads::g_blocking_enter = prev_enter;
+    idroid::threads::g_blocking_leave = prev_leave;
   }
 
   if (failures) {
