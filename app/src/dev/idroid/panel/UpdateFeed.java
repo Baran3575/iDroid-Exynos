@@ -72,9 +72,14 @@ final class UpdateFeed {
      */
     static String notes(String html, boolean chinese) {
         String[] halves = html == null ? new String[0] : html.split("(?i)<hr[^>]*>");
+        return plain(pickHalf(halves, chinese));
+    }
+
+    /** The half in this language: the last whose Han content matches it, else the first. */
+    static String pickHalf(String[] halves, boolean chinese) {
         String part = halves.length > 0 ? halves[0] : "";
-        if (halves.length > 1) for (String h : halves) if (hasHan(plain(h)) == chinese) part = h;
-        return plain(part);
+        if (halves.length > 1) for (String h : halves) if (hasHan(h) == chinese) part = h;
+        return part;
     }
 
     /** HTML as the words in it, a line for each of its paragraphs, list items and headings. */
