@@ -2366,21 +2366,33 @@ int main() {
         check("unregistered AF_UNIX SOCK_DGRAM falls back to probe and returns ENOBUFS",
               err == darwin::err(ENOBUFS));
 
-        // Concurrent invalidation of a live AF_UNIX SOCK_DGRAM fd must never return false.
+        // Concurrent invalidation of a cached live AF_UNIX SOCK_DGRAM fd must never return false.
         {
-          int live = native_pair[0];
-          std::atomic<bool> stop{false};
           std::atomic<bool> saw_false{false};
-          std::thread invalidator([&]() {
-            for (int i = 0; i < 10000; ++i) {
-              trap::net_fd_closed(live);
+          for (int round = 0; round < 500 && !saw_false.load(std::memory_order_relaxed); ++round) {
+            trap::Sys sp_live = call(B_socketpair, {1, SOCK_DGRAM, 0, G(kData)});
+            if (sp_live.err) {
+              saw_false.store(true, std::memory_order_relaxed);
+              break;
             }
+            int* lfds = P<int>(kData);
+            int live = lfds[0], peer = lfds[1];
+            std::atomic<bool> start{false};
+            std::atomic<bool> stop{false};
+            std::thread reader([&]() {
+              while (!start.load(std::memory_order_acquire)) {}
+              while (!stop.load(std::memory_order_acquire)) {
+                if (!trap::local_dgram(live)) saw_false.store(true, std::memory_order_relaxed);
+              }
+            });
+            start.store(true, std::memory_order_release);
+            trap::net_fd_closed(live);
             stop.store(true, std::memory_order_release);
-          });
-          while (!stop.load(std::memory_order_acquire)) {
-            if (!trap::local_dgram(live)) saw_false.store(true, std::memory_order_relaxed);
+            reader.join();
+            close(live);
+            trap::net_fd_closed(peer);
+            close(peer);
           }
-          invalidator.join();
           check("concurrent invalidation never makes local_dgram return false on live AF_UNIX SOCK_DGRAM",
                 !saw_false.load(std::memory_order_relaxed));
         }
