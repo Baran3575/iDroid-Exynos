@@ -514,8 +514,10 @@ int main() {
   }
 
   // Failed I/O completion: aio_read on a directory submits, completes with EISDIR and ret == -1.
-  int dirfd = open("/", O_RDONLY);
-  check(dirfd >= 0, "open root dir");
+  // Android app users may read their temporary directory but not the filesystem root.
+  int dirfd = tmp && *tmp ? open(tmp, O_RDONLY | O_DIRECTORY) : -1;
+  if (dirfd < 0) dirfd = open("/", O_RDONLY | O_DIRECTORY);
+  check(dirfd >= 0, "open directory for aio_read");
   if (dirfd >= 0) {
     DarwinAiocb dcb = make_cb(dirfd, 0, rbuf, 4);
     check(run(B_aio_read, ptr(&dcb)).err == 0, "aio_read on dir submits");
