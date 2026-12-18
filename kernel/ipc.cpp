@@ -2087,26 +2087,27 @@ int task_create_for_spawn(int32_t pid, int parent, bool inherit_vm) {
   IpcHold h;
   int t = new_task(pid);
   if (t < 0) return -1;
-  if (parent >= 0 && parent < kMaxTasks)
+  if (parent >= 0 && parent < kMaxTasks) {
     memcpy(g->tasks[t].comm, g->tasks[parent].comm, sizeof g->tasks[t].comm);
-  // Special and registered ports are inherited: each copy holds a send right.
-  for (int i = 0; i < 3; ++i) {
-    uint32_t id = g->tasks[parent].registered[i];
-    if (id && id != kDead && g->ports[id].alive) {
-      g->tasks[t].registered[i] = id;
-      g->ports[id].srights++;
+    // Special and registered ports are inherited: each copy holds a send right.
+    for (int i = 0; i < 3; ++i) {
+      uint32_t id = g->tasks[parent].registered[i];
+      if (id && id != kDead && g->ports[id].alive) {
+        g->tasks[t].registered[i] = id;
+        g->ports[id].srights++;
+      }
     }
-  }
-  for (int i = 0; i < 16; ++i) {
-    uint64_t key = g->tasks[parent].special[i];
-    if (uint32_t id = port_for_key(key)) {
-      g->tasks[t].special[i] = key;
-      g->ports[id].srights++;
+    for (int i = 0; i < 16; ++i) {
+      uint64_t key = g->tasks[parent].special[i];
+      if (uint32_t id = port_for_key(key)) {
+        g->tasks[t].special[i] = key;
+        g->ports[id].srights++;
+      }
     }
-  }
-  if (inherit_vm) {
-    g->tasks[t].reclaim_addr = g->tasks[parent].reclaim_addr;
-    g->tasks[t].reclaim_size = g->tasks[parent].reclaim_size;
+    if (inherit_vm) {
+      g->tasks[t].reclaim_addr = g->tasks[parent].reclaim_addr;
+      g->tasks[t].reclaim_size = g->tasks[parent].reclaim_size;
+    }
   }
   return t;
 }
