@@ -28,6 +28,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 #include <cstring>
 #include <initializer_list>
 #include <string>
@@ -2364,6 +2365,50 @@ int main() {
         }
         check("unregistered AF_UNIX SOCK_DGRAM falls back to probe and returns ENOBUFS",
               err == darwin::err(ENOBUFS));
+
+        // Concurrent invalidation of a live AF_UNIX SOCK_DGRAM fd must never return false.
+        {
+          int live = native_pair[0];
+          std::atomic<bool> stop{false};
+          std::atomic<bool> saw_false{false};
+          std::thread invalidator([&]() {
+            for (int i = 0; i < 10000; ++i) {
+              trap::net_fd_closed(live);
+            }
+            stop.store(true, std::memory_order_release);
+          });
+          while (!stop.load(std::memory_order_acquire)) {
+            if (!trap::local_dgram(live)) saw_false.store(true, std::memory_order_relaxed);
+          }
+          invalidator.join();
+          check("concurrent invalidation never makes local_dgram return false on live AF_UNIX SOCK_DGRAM",
+                !saw_false.load(std::memory_order_relaxed));
+        }
+
+        // NecpReset::Fork clears cached local_dgram state so inherited/reopened slots probe live.
+        {
+          trap::Sys sp2 = call(B_socketpair, {1, SOCK_DGRAM, 0, G(kData)});
+          if (!sp2.err) {
+            int* pfds = P<int>(kData);
+            int p0 = pfds[0], p1 = pfds[1];
+            trap::necp_reset(trap::NecpReset::Fork);
+            check("NecpReset::Fork keeps live AF_UNIX SOCK_DGRAM working via probe",
+                  trap::local_dgram(p0));
+            close(p0);
+            close(p1);
+            int devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
+            if (devnull >= 0) {
+              if (devnull != p0 && dup2(devnull, p0) == p0) {
+                close(devnull);
+                devnull = p0;
+              }
+              check("NecpReset::Fork does not misclassify reopened non-socket fd",
+                    !trap::local_dgram(devnull));
+              close(devnull);
+            }
+          }
+        }
+
         close(native_pair[0]);
         close(native_pair[1]);
       }

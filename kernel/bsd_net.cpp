@@ -120,8 +120,11 @@ constexpr uint8_t kGuestReuseTracked = 1u << 2;  // reuse bits initialized for t
 constexpr int kInertBits = 65536;
 constexpr uint32_t kNstatCtlId = 2;
 std::atomic<uint64_t> g_inert_ctl[kInertBits / 64];
-std::atomic<uint64_t> g_local_dgram_known[kInertBits / 64];
-std::atomic<uint64_t> g_local_dgram[kInertBits / 64];
+// 2-bit classification per fd: 0 = unknown (live probe), 1 = non-local-dgram, 2 = AF_UNIX SOCK_DGRAM.
+constexpr uint64_t kLocalDgramUnknown = 0;
+constexpr uint64_t kLocalDgramOther = 1;
+constexpr uint64_t kLocalDgramUnix = 2;
+std::atomic<uint64_t> g_local_dgram_state[kInertBits / 32];
 
 bool local_dgram_probe(int fd) {
   int v = 0;
@@ -131,19 +134,24 @@ bool local_dgram_probe(int fd) {
   return getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &v, &n) == 0 && v == AF_UNIX;
 }
 
-void set_local_dgram(int fd, bool v) {
+void set_local_dgram_state(int fd, uint64_t state) {
   if (fd < 0 || fd >= kInertBits) return;
-  uint64_t bit = 1ull << (fd & 63);
-  if (v) g_local_dgram[fd >> 6].fetch_or(bit, std::memory_order_relaxed);
-  else g_local_dgram[fd >> 6].fetch_and(~bit, std::memory_order_relaxed);
-  g_local_dgram_known[fd >> 6].fetch_or(bit, std::memory_order_release);
+  const unsigned shift = static_cast<unsigned>(fd & 31) * 2;
+  const uint64_t mask = 3ull << shift;
+  const uint64_t val = (state & 3ull) << shift;
+  auto& slot = g_local_dgram_state[fd >> 5];
+  uint64_t cur = slot.load(std::memory_order_relaxed);
+  while (!slot.compare_exchange_weak(cur, (cur & ~mask) | val,
+                                     std::memory_order_release,
+                                     std::memory_order_relaxed)) {}
+}
+
+void set_local_dgram(int fd, bool v) {
+  set_local_dgram_state(fd, v ? kLocalDgramUnix : kLocalDgramOther);
 }
 
 void clear_local_dgram(int fd) {
-  if (fd < 0 || fd >= kInertBits) return;
-  uint64_t bit = 1ull << (fd & 63);
-  g_local_dgram_known[fd >> 6].fetch_and(~bit, std::memory_order_release);
-  g_local_dgram[fd >> 6].fetch_and(~bit, std::memory_order_relaxed);
+  set_local_dgram_state(fd, kLocalDgramUnknown);
 }
 
 struct IcmpProbe {
@@ -1468,13 +1476,14 @@ void handle_message(CtlSocket& s, const uint8_t* data, size_t len) {
 }  // namespace
 
 // Fast-path check for known socket descriptors without per-packet getsockopt();
-// unknown descriptors (e.g. fileport::copy() or post-dup) fall back to probing.
+// unknown descriptors (e.g. fileport::copy(), post-dup, or post-fork) fall back to probing.
 bool local_dgram(int fd) {
   if (fd < 0) return false;
   if (fd < kInertBits) {
-    uint64_t bit = 1ull << (fd & 63);
-    if (g_local_dgram_known[fd >> 6].load(std::memory_order_acquire) & bit)
-      return (g_local_dgram[fd >> 6].load(std::memory_order_relaxed) & bit) != 0;
+    const unsigned shift = static_cast<unsigned>(fd & 31) * 2;
+    const uint64_t state = (g_local_dgram_state[fd >> 5].load(std::memory_order_acquire) >> shift) & 3ull;
+    if (state == kLocalDgramUnix) return true;
+    if (state == kLocalDgramOther) return false;
   }
   return local_dgram_probe(fd);
 }
@@ -1482,8 +1491,9 @@ bool local_dgram(int fd) {
 // Local datagram sockets. Darwin puts a datagram straight into its receiver's buffer: where
 // that is full, the send fails at once with ENOBUFS, blocking socket or not (the datagram is
 // dropped); Linux's blocks. launchd logs into the syslog socket it holds for logd before
-// logd runs: on Linux it would wait there for ever. Asked of the socket itself, as a
-// descriptor can be duplicated, passed or replaced in ways a table here would miss.
+// logd runs: on Linux it would wait there for ever. Known sockets use the atomic 2-bit
+// classification cache above; unknown or invalidated descriptors fall back to probing the
+// socket itself so duplicated, passed, or inherited descriptors still behave identically.
 
 namespace {
 
@@ -4155,15 +4165,17 @@ void necp_after_fork() { g_meta_lock.unlock(); g_ctl_lock.unlock(); g_necp_lock.
 // XNU necp_open sets FP_CLOFORK and FP_CLOEXEC. A plain duplicate clears
 // both. Apply CLOFORK before spawn file actions, CLOEXEC after them.
 void necp_reset(NecpReset how) {
-  if (how == NecpReset::Exec) {
-    for (size_t w = 0; w < kInertBits / 64; ++w) {
-      uint64_t bits = g_local_dgram_known[w].load(std::memory_order_relaxed);
-      while (bits) {
-        int b = __builtin_ctzll(bits);
-        int fd = static_cast<int>(w * 64 + b);
+  if (how != NecpReset::Exec) {
+    for (auto& w : g_local_dgram_state) w.store(0, std::memory_order_relaxed);
+  } else {
+    for (size_t w = 0; w < kInertBits / 32; ++w) {
+      uint64_t word = g_local_dgram_state[w].load(std::memory_order_relaxed);
+      if (!word) continue;
+      for (int lane = 0; lane < 32; ++lane) {
+        if (((word >> (lane * 2)) & 3ull) == kLocalDgramUnknown) continue;
+        int fd = static_cast<int>(w * 32 + lane);
         int fl = fcntl(fd, F_GETFD);
         if (fl < 0 || (fl & FD_CLOEXEC)) clear_local_dgram(fd);
-        bits &= bits - 1;
       }
     }
   }
