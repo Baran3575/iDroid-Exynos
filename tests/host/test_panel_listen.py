@@ -16,18 +16,19 @@ import panel
 
 
 class PanelListenTest(unittest.TestCase):
-    def capture(self, samples):
+    def capture(self, samples, bits=16):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "clip.wav"
             client, source = socket.socketpair()
             with client, source:
-                source.sendall(struct.pack("<4I", panel.AUDIO, 1000, 1, 16) + samples)
+                source.sendall(struct.pack("<4I", panel.AUDIO, 1000, 1, bits) + samples)
                 source.shutdown(socket.SHUT_WR)
                 output = io.StringIO()
                 with patch.object(panel.socket, "create_connection", return_value=client), \
                         patch.object(panel.time, "time", return_value=100), redirect_stdout(output):
                     panel.main(["listen", str(path), "0.02"])
             with wave.open(str(path), "rb") as clip:
+                self.assertEqual(clip.getsampwidth(), 2)
                 self.assertEqual(clip.getnframes(), 20)
                 return clip.readframes(20), output.getvalue()
 
@@ -41,4 +42,13 @@ class PanelListenTest(unittest.TestCase):
         samples = bytes(range(20))
         pcm, report = self.capture(samples)
         self.assertEqual(pcm, samples + bytes(20))
+        self.assertIn("0.01 s of sound", report)
+
+    def test_float32_written_as_pcm16(self):
+        values = [0.0, 0.5, -0.5, 1.0, -1.0, 2.0, -2.0, float("nan"), float("inf"), float("-inf")]
+        samples = struct.pack(f"<{len(values)}f", *values)
+        pcm, report = self.capture(samples, bits=32)
+        expected = [0, 16384, -16384, 32767, -32768, 32767, -32768, 0, 0, 0] + [0] * 10
+        self.assertEqual(list(struct.unpack("<20h", pcm)), expected)
+        self.assertIn("Float32 input, PCM16 WAV", report)
         self.assertIn("0.01 s of sound", report)

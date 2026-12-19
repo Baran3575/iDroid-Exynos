@@ -142,7 +142,7 @@ def listen(path, seconds):
 
     s = socket.create_connection(("127.0.0.1", 27043))
     magic, rate, channels, bits = struct.unpack("<4I", recv_exact(s, 16))
-    if magic != AUDIO:
+    if magic != AUDIO or bits not in (16, 32):
         sys.exit("not the audio link")
     frame = channels * bits // 8
     total = int(seconds * rate) * frame
@@ -176,12 +176,23 @@ def listen(path, seconds):
         if elapsed >= seconds:
             break
     out += bytes(max(0, total - len(out)))
+    if bits == 32:
+        # IDAU32 is IEEE float. Keep listen's WAV output signed PCM16 for test-audio.sh.
+        # A non-finite sample (NaN, infinity) is written as silence.
+        import array
+        import math
+        pcm = array.array("h", (min(32767, max(-32768, round(x * 32768))) if math.isfinite(x) else 0
+                                for x, in struct.iter_unpack("<f", out)))
+        if sys.byteorder != "little":
+            pcm.byteswap()
+        out = pcm.tobytes()
     with wave.open(path, "wb") as w:
         w.setnchannels(channels)
-        w.setsampwidth(bits // 8)
+        w.setsampwidth(2)
         w.setframerate(rate)
         w.writeframes(bytes(out))
-    print(f"{path}: {rate} Hz, {channels} channels, {bits} bits; {heard // frame / rate:.2f} s of sound in {seconds:g} s")
+    heard_as = "Float32 input, PCM16 WAV" if bits == 32 else "PCM16"
+    print(f"{path}: {rate} Hz, {channels} channels, {heard_as}; {heard // frame / rate:.2f} s of sound in {seconds:g} s")
 
 
 def main(argv):

@@ -1237,6 +1237,108 @@ func TestBookassetdReenabled(t *testing.T) {
 	}
 }
 
+// healthd answers Settings > Emergency SOS for the Medical ID's emergency contacts: it stays
+// in launchd.plist, on demand, and an existing root's disabled.plist loses it (issue #2229).
+func TestHealthdOnDemand(t *testing.T) {
+	const label = "com.apple.healthd"
+	for _, l := range launchdDisabledLabels {
+		if l == label {
+			t.Errorf("%s is still in launchdDisabledLabels", label)
+		}
+	}
+	reenabled := false
+	for _, l := range launchdReenabledLabels {
+		reenabled = reenabled || l == label
+	}
+	if !reenabled {
+		t.Errorf("%s is missing from launchdReenabledLabels", label)
+	}
+	doc := map[string]any{"LaunchDaemons": map[string]any{
+		"/System/Library/LaunchDaemons/com.apple.healthd.plist": map[string]any{
+			"Label":        label,
+			"RunAtLoad":    true,
+			"KeepAlive":    true,
+			"LaunchEvents": map[string]any{"com.apple.notifyd.matching": map[string]any{}},
+			"MachServices": map[string]any{"com.apple.healthd.server": true},
+		},
+	}}
+	pruneLaunchdDoc(doc)
+	job, ok := doc["LaunchDaemons"].(map[string]any)["/System/Library/LaunchDaemons/com.apple.healthd.plist"].(map[string]any)
+	if !ok {
+		t.Fatalf("%s was removed from LaunchDaemons", label)
+	}
+	if _, ok := job["MachServices"]; !ok {
+		t.Errorf("%s lost its MachServices", label)
+	}
+	for _, eager := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents"} {
+		if _, present := job[eager]; present {
+			t.Errorf("%s kept %s: it would start without being asked", label, eager)
+		}
+	}
+
+	// A root pruned before has it in disabled.plist: it comes off.
+	db := filepath.Join(t.TempDir(), "com.apple.xpc.launchd")
+	if err := os.MkdirAll(db, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old, err := plist.MarshalIndent(map[string]any{label: true}, plist.XMLFormat, "\t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(db, "disabled.plist"), old, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := disableDaemons(db, false); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(db, "disabled.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var off map[string]any
+	if _, err := plist.Unmarshal(raw, &off); err != nil {
+		t.Fatal(err)
+	}
+	if _, still := off[label]; still {
+		t.Errorf("%s is still disabled on a root that had it so", label)
+	}
+}
+
+// deviceaccessd answers the DeviceAccess session Settings keeps open: it stays in
+// launchd.plist, on demand, and an existing root's disabled.plist loses it.
+func TestDeviceaccessdOnDemand(t *testing.T) {
+	const label = "com.apple.deviceaccessd"
+	const key = "/System/Library/LaunchDaemons/com.apple.deviceaccessd.plist"
+	for _, l := range launchdDisabledLabels {
+		if l == label {
+			t.Errorf("%s is still in launchdDisabledLabels", label)
+		}
+	}
+	reenabled := false
+	for _, l := range launchdReenabledLabels {
+		reenabled = reenabled || l == label
+	}
+	if !reenabled {
+		t.Errorf("%s is missing from launchdReenabledLabels", label)
+	}
+	doc := map[string]any{"LaunchDaemons": map[string]any{key: map[string]any{
+		"Label":        label,
+		"MachServices": map[string]any{"com.apple.DeviceAccess.xpc": true},
+		"LaunchEvents": map[string]any{"com.apple.notifyd.matching": map[string]any{}},
+	}}}
+	pruneLaunchdDoc(doc)
+	job, ok := doc["LaunchDaemons"].(map[string]any)[key].(map[string]any)
+	if !ok {
+		t.Fatalf("%s was removed from LaunchDaemons", label)
+	}
+	if _, ok := job["MachServices"]; !ok {
+		t.Errorf("%s lost its MachServices", label)
+	}
+	if _, ok := job["LaunchEvents"]; ok {
+		t.Errorf("%s kept its LaunchEvents: it would start without being asked", label)
+	}
+}
+
 // searchd serves com.apple.spotlight.IndexAgent (looked up by assetsd) and rapportd serves
 // com.apple.CompanionLink (looked up by homed): both are removed from disabled.plist on
 // existing iOS roots and kept strictly on demand in launchd.plist.
@@ -3769,5 +3871,102 @@ func TestRefreshMacLaunchdEnablesMacWifiStack(t *testing.T) {
 	}
 	if job, _ := lds["/System/Library/LaunchDaemons/com.apple.airportd.plist"].(map[string]any); job["LaunchEvents"] == nil {
 		t.Fatal("airportd lost its IO80211Controller LaunchEvents")
+	}
+}
+
+// TestRefreshMacLaunchdKeepsBiometrickitd verifies the upgrade path for roots pruned before
+// the authorization sheet's LocalAuthentication daemon was kept: com.apple.biometrickitd
+// lives only in .orig and must regain its MachServices, still started on demand.
+func TestRefreshMacLaunchdKeepsBiometrickitd(t *testing.T) {
+	if macDisabledDaemons["com.apple.biometrickitd"] {
+		t.Fatal("com.apple.biometrickitd must not be disabled: the authorization sheet needs coreauthd's lookup of it")
+	}
+
+	root := t.TempDir()
+	for _, rel := range []string{
+		"System/Library/xpc",
+		"System/Library/LaunchDaemons",
+		"System/Library/LaunchDaemons.orig",
+	} {
+		if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The program is a fixture: pruning keeps a job whose Program is missing, and the real
+	// path is whatever the firmware ships.
+	const program = "/System/Library/CoreServices/biometrickitd"
+	if err := os.MkdirAll(filepath.Join(root, filepath.Dir(program)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, program), []byte("binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	job := map[string]any{
+		"Label":       "com.apple.biometrickitd",
+		"Program":     program,
+		"RunAtLoad":   true,
+		"KeepAlive":   map[string]any{"Crashed": true},
+		"MachServices": map[string]any{"com.apple.biometrickitd": true},
+	}
+	raw, err := plist.Marshal(job, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "System/Library/LaunchDaemons.orig/com.apple.biometrickitd.plist"),
+		raw, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(root, "System/Library/xpc/launchd.plist.orig"),
+		map[string]any{"LaunchDaemons": map[string]any{
+			"/System/Library/LaunchDaemons/com.apple.biometrickitd.plist": job,
+		}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(root, "System/Library/xpc/launchd.plist"),
+		map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "System/Library/xpc/.launchd.pruned"),
+		[]byte("mac-12\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshMacLaunchd(root); err != nil {
+		t.Fatalf("refreshMacLaunchd: %v", err)
+	}
+
+	got, err := os.ReadFile(filepath.Join(root, "System/Library/LaunchDaemons/com.apple.biometrickitd.plist"))
+	if err != nil {
+		t.Fatalf("com.apple.biometrickitd.plist not restored: %v", err)
+	}
+	var back map[string]any
+	if _, err := plist.Unmarshal(got, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back["Label"] != "com.apple.biometrickitd" {
+		t.Fatalf("restored job has label %v", back["Label"])
+	}
+	if ms, _ := back["MachServices"].(map[string]any); ms["com.apple.biometrickitd"] != true {
+		t.Fatal("the restored job lost its MachServices: coreauthd's lookup still answers error 3")
+	}
+	if back["RunAtLoad"] != nil || back["KeepAlive"] != nil {
+		t.Fatal("the daemon should stay on demand, not start at boot")
+	}
+
+	rawCache, err := os.ReadFile(filepath.Join(root, "System/Library/xpc/launchd.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(rawCache, &doc); err != nil {
+		t.Fatal(err)
+	}
+	lds, _ := doc["LaunchDaemons"].(map[string]any)
+	cached, _ := lds["/System/Library/LaunchDaemons/com.apple.biometrickitd.plist"].(map[string]any)
+	if cached == nil {
+		t.Fatal("com.apple.biometrickitd missing from the launchd.plist cache")
+	}
+	if cached["MachServices"] == nil {
+		t.Fatal("the cached job lost its MachServices")
 	}
 }
